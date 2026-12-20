@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""ForgeAttest M1 E2E: serve + --no-ui, auth/RBAC, injection, pack/run,
+"""ForgeWitness M1 E2E: serve + --no-ui, auth/RBAC, injection, pack/run,
 verdict edges, idempotency, redaction-before-persist proof. Fixture only."""
 import json, os, pathlib, secrets, subprocess, sys, tempfile, time, urllib.request, urllib.error
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-BIN = ROOT / "target/debug/forgeattest"
+BIN = ROOT / "target/debug/forgewitness"
 PASS = FAIL = 0
 def check(name, cond, extra=""):
     global PASS, FAIL
@@ -40,7 +40,7 @@ def run_mode(port, no_ui, tmp):
     users = tmp / f"users{port}.json"; dbdir = tmp / f"db{port}"; dbdir.mkdir()
     db = dbdir / "fa.db"
     toks = {r: secrets.token_hex(16) for r in ["admin", "operator", "viewer", "adapter"]}
-    env = dict(os.environ, FORGEATTEST_EVIDENCE_KEY=secrets.token_hex(32))
+    env = dict(os.environ, FORGEWITNESS_EVIDENCE_KEY=secrets.token_hex(32))
     for role, tok in toks.items():
         e = dict(env, FA_TOK=tok)
         subprocess.run([str(BIN), "user-add", "--users", str(users), "--name", role,

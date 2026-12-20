@@ -1,4 +1,4 @@
-use forgeattest::*;
+use forgewitness::*;
 use serde_json::{json, Map};
 
 fn pack() -> serde_json::Value {

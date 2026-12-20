@@ -1,14 +1,19 @@
-# ForgeAttest M1 (fixture only)
+# ForgeWitness M1 (fixture only)
 
-ForgeAttest checks: "is the router really in the state we intended?"
+Owner: Deepak Singh · Contributor: Muse
+
+ForgeWitness checks: "is the router really in the state we intended?"
 Engineer writes a check pack once. Each check uses a command from a
 curated catalogue (never free-typed commands), parses output as Raw
 text or TextFSM table, and compares with expected intent values.
 
 **M1 honesty label: fixture only.** No device contact, no SSH, no
 push, no deploy. Sample outputs are fake. Real-device claims need
-M2/M3 lab packet capture. Plan: `forgeattest-plan-v2.2.md`, 3/3 AGREE.
+M2/M3 lab packet capture. Plan: [docs/plan-v2.2.md](docs/plan-v2.2.md), 3/3 AGREE.
 Wire contract: `forgecheck/1` (name-independent).
+Renamed ForgeAttest -> ForgeWitness 2026-12-21 before first public
+push: forgeattest.com already existed. Plan docs keep old name in
+review history.
 
 ## What M1 has
 - Command catalogue: 16 seeded EOS + IOS-XE show commands (BGP, OSPF,
@@ -50,17 +55,17 @@ export PATH=$HOME/.cargo/bin:$PATH
 cargo build --release
 # 1. make users (token from your env, never typed into files)
 export FA_ADMIN_TOKEN=choose-a-long-token-here
-./target/release/forgeattest user-add --users data/users.json \
+./target/release/forgewitness user-add --users data/users.json \
   --name admin --role admin --token-env FA_ADMIN_TOKEN
 # 2. evidence key: 32 bytes hex, from vault/env (example generates one)
-export FORGEATTEST_EVIDENCE_KEY=$(python3 -c "import secrets;print(secrets.token_hex(32))")
+export FORGEWITNESS_EVIDENCE_KEY=$(python3 -c "import secrets;print(secrets.token_hex(32))")
 # 3. serve GUI+API on loopback
-./target/release/forgeattest serve --bind 127.0.0.1:8791 \
-  --users data/users.json --db data/forgeattest.db
+./target/release/forgewitness serve --bind 127.0.0.1:8791 \
+  --users data/users.json --db data/forgewitness.db
 # open http://127.0.0.1:8791 , login with token
 # API-only mode: add --no-ui
 ```
-Key file alternative: `FORGEATTEST_EVIDENCE_KEY_FILE=/path/outside/db/dir/key.hex`
+Key file alternative: `FORGEWITNESS_EVIDENCE_KEY_FILE=/path/outside/db/dir/key.hex`
 (refused if beside the DB).
 
 ## Test

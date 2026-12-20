@@ -1,6 +1,6 @@
-//! ForgeAttest M1 core: catalogue-only commands, pack model, Raw/TextFSM
+//! ForgeWitness M1 core: catalogue-only commands, pack model, Raw/TextFSM
 //! engine, verdict algebra, compare, redaction. Fixture only, no device
-//! contact, no SSH. Plan: forgeattest-plan-v2.2.md (11A/11B/11C normative).
+//! contact, no SSH. Plan: forgewitness-plan-v2.2.md (11A/11B/11C normative).
 pub mod textfsm;
 
 use regex::Regex;
@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 
 pub const CONTRACT: &str = "forgecheck/1"; // name-independent wire id (E2)
 pub const CATALOGUE_VERSION: &str = "catalogue/1";
-pub const ENGINE_VERSION: &str = "forgeattest-engine/1 textfsm-subset/1";
+pub const ENGINE_VERSION: &str = "forgewitness-engine/1 textfsm-subset/1";
 pub const TIER: &str = "fixture";
 pub const FRESHNESS_TTL_SECS: i64 = 900; // inventory/intent N/A source (P1-c)
 pub const PRE_RUN_TTL_SECS: i64 = 3600;
@@ -651,7 +651,7 @@ pub fn openapi() -> Value {
             .insert(m.into(), json!({"summary": format!("{m} {path}"), "responses": {"200": {"description": "ok"}}}));
     }
     json!({"openapi": "3.0.0",
-        "info": {"title": "ForgeAttest", "version": "0.1.0",
+        "info": {"title": "ForgeWitness", "version": "0.1.0",
                  "description": "contract forgecheck/1 (name-independent), tier=fixture, M1 no device contact"},
         "paths": Value::Object(p)})
 }

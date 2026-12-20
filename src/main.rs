@@ -1,5 +1,5 @@
 use aes_gcm::{aead::{Aead, KeyInit}, Aes256Gcm, Key, Nonce};
-use forgeattest::*;
+use forgewitness::*;
 use rand::RngCore;
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
@@ -35,12 +35,12 @@ struct State {
     retention: (i64, i64, i64), // raw, parsed, verdict days
 }
 fn evidence_key(db_path: &Path) -> Result<Option<[u8; 32]>, String> {
-    if let Ok(hexkey) = std::env::var("FORGEATTEST_EVIDENCE_KEY") {
+    if let Ok(hexkey) = std::env::var("FORGEWITNESS_EVIDENCE_KEY") {
         let bytes = hex::decode(hexkey.trim()).map_err(|_| "evidence key env not hex")?;
         if bytes.len() != 32 { return Err("evidence key must be 32 bytes hex".into()); }
         let mut k = [0u8; 32]; k.copy_from_slice(&bytes); return Ok(Some(k));
     }
-    if let Ok(path) = std::env::var("FORGEATTEST_EVIDENCE_KEY_FILE") {
+    if let Ok(path) = std::env::var("FORGEWITNESS_EVIDENCE_KEY_FILE") {
         let kp = PathBuf::from(&path);
         // Never key beside DB by default (A2).
         if kp.parent() == db_path.parent() {
@@ -113,7 +113,7 @@ fn run(args: &[String]) -> Result<String, String> {
             Ok(format!("user {name} role={role} token hashed stored\n"))
         }
         Some("serve") => serve(args),
-        _ => Err("usage: forgeattest catalogue|user-add --users F --name N --role R --token-env VAR|serve [--bind 127.0.0.1:8791] --users F --db F [--no-ui]".into()),
+        _ => Err("usage: forgewitness catalogue|user-add --users F --name N --role R --token-env VAR|serve [--bind 127.0.0.1:8791] --users F --db F [--no-ui]".into()),
     }
 }
 fn serve(args: &[String]) -> Result<String, String> {
@@ -130,14 +130,14 @@ fn serve(args: &[String]) -> Result<String, String> {
          CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY AUTOINCREMENT,ts INTEGER,actor TEXT,action TEXT,detail TEXT);",
     ).map_err(|e| e.to_string())?;
     let retention = (
-        std::env::var("FORGEATTEST_RETENTION_RAW_DAYS").ok().and_then(|v| v.parse().ok()).unwrap_or(30),
-        std::env::var("FORGEATTEST_RETENTION_PARSED_DAYS").ok().and_then(|v| v.parse().ok()).unwrap_or(90),
-        std::env::var("FORGEATTEST_RETENTION_VERDICT_DAYS").ok().and_then(|v| v.parse().ok()).unwrap_or(365),
+        std::env::var("FORGEWITNESS_RETENTION_RAW_DAYS").ok().and_then(|v| v.parse().ok()).unwrap_or(30),
+        std::env::var("FORGEWITNESS_RETENTION_PARSED_DAYS").ok().and_then(|v| v.parse().ok()).unwrap_or(90),
+        std::env::var("FORGEWITNESS_RETENTION_VERDICT_DAYS").ok().and_then(|v| v.parse().ok()).unwrap_or(365),
     );
     let st = State { db: Mutex::new(conn), users_path, ui: !args.iter().any(|a| a == "--no-ui"),
                      key: evidence_key(&db_path)?, retention };
     let listener = TcpListener::bind(&bind).map_err(|e| e.to_string())?;
-    eprintln!("forgeattest serve {bind} contract={CONTRACT} tier={TIER} ui={} evidence_key={}",
+    eprintln!("forgewitness serve {bind} contract={CONTRACT} tier={TIER} ui={} evidence_key={}",
         st.ui, if st.key.is_some() { "configured" } else { "UNAVAILABLE-fail-closed" });
     for stream in listener.incoming() {
         let mut stream = match stream { Ok(s) => s, Err(_) => continue };
