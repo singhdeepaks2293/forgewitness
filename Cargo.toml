@@ -1,0 +1,19 @@
+[package]
+name = "forgeattest"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "ForgeAttest M1 - catalogue-only intent checks, Raw/TextFSM engine, fixture runner, forgecheck/1 contract"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+hex = "0.4"
+regex = "1"
+rusqlite = { version = "0.43", features = ["bundled"] }
+aes-gcm = "0.10"
+rand = "0.8"
+
+[profile.release]
+opt-level = 2

@@ -1,0 +1,42 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ForgeAttest M1 — fixture</title>
+<style>body{font-family:system-ui,sans-serif;margin:0;background:#0f172a;color:#e2e8f0}
+header{padding:14px 20px;background:#1e293b;display:flex;gap:16px;align-items:center}
+.badge{background:#b45309;color:#fff;padding:2px 10px;border-radius:10px;font-size:12px}
+main{padding:20px;max-width:1100px;margin:auto}section{background:#1e293b;border-radius:10px;padding:16px;margin:14px 0}
+button{background:#2563eb;color:#fff;border:0;padding:8px 14px;border-radius:6px;cursor:pointer}
+input,textarea,select{background:#0f172a;color:#e2e8f0;border:1px solid #475569;border-radius:6px;padding:7px;width:100%;margin:4px 0}
+pre{white-space:pre-wrap;background:#020617;padding:10px;border-radius:8px;overflow:auto}
+table{border-collapse:collapse}td,th{border:1px solid #475569;padding:5px 9px}
+.pass{color:#4ade80}.fail{color:#f87171}.unknown{color:#fbbf24}</style></head><body>
+<header><h2 style="margin:0">ForgeAttest</h2><span class="badge">M1 FIXTURE — no device contact</span>
+<span>contract forgecheck/1 · catalogue-only commands</span></header>
+<main>
+<section><h3>Login</h3><input id="token" type="password" placeholder="Bearer token">
+<button onclick="login()">Login</button> <span id="who"></span></section>
+<section><h3>Command catalogue (picker only — no free-form command)</h3>
+<button onclick="loadCat()">Load catalogue</button><div id="cat"></div></section>
+<section><h3>Check packs</h3><button onclick="loadPacks()">Load packs</button><pre id="packs"></pre>
+<textarea id="pack" rows="12" placeholder='Pack JSON: checks reference catalogue_id only'></textarea>
+<button onclick="publish()">Validate + publish pack</button></section>
+<section><h3>Test against sample</h3>
+<textarea id="sample" rows="6" placeholder='{"pack":{...},"intent":{},"samples":{"check-name":"show output"}}'></textarea>
+<button onclick="testSample()">Run sample test</button><pre id="sampleOut"></pre></section>
+<section><h3>Runs / evidence</h3><button onclick="loadRuns()">Load runs</button><pre id="runs"></pre></section>
+</main><script>
+let tok=sessionStorage.getItem('fa_token')||'';
+async function api(m,p,b){const r=await fetch(p,{method:m,headers:{'Authorization':'Bearer '+tok,'Content-Type':'application/json'},body:b?JSON.stringify(b):undefined});return [r.status,await r.json()]}
+async function login(){tok=document.getElementById('token').value;sessionStorage.setItem('fa_token',tok);
+ const [s,v]=await api('POST','/api/login');document.getElementById('who').textContent=s==200?('logged in '+v.name+' ('+v.role+')'):JSON.stringify(v)}
+async function loadCat(){const [s,v]=await api('GET','/api/catalogue');
+ document.getElementById('cat').innerHTML='<table><tr><th>id</th><th>vendor</th><th>description</th><th>secret</th></tr>'+
+ (v.entries||[]).map(e=>`<tr><td>${e.id}</td><td>${e.vendor}</td><td>${e.description}</td><td>${e.secret_class}</td></tr>`).join('')+'</table>'}
+async function loadPacks(){const [s,v]=await api('GET','/api/packs');document.getElementById('packs').textContent=JSON.stringify(v,null,2)}
+async function publish(){const p=JSON.parse(document.getElementById('pack').value);
+ const [s,v]=await api('POST','/api/packs',p);document.getElementById('packs').textContent=JSON.stringify(v,null,2)}
+async function testSample(){const b=JSON.parse(document.getElementById('sample').value);
+ const [s,v]=await api('POST','/api/packs/test-sample',b);
+ document.getElementById('sampleOut').textContent=JSON.stringify(v,null,2)}
+async function loadRuns(){const [s,v]=await api('GET','/api/check-runs');document.getElementById('runs').textContent=JSON.stringify(v,null,2)}
+</script></body></html>
