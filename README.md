@@ -29,17 +29,17 @@ authority**: it never pushes config, never auto-rollbacks, never
 auto-raises tickets. RunForge executes changes, ForgeCTM owns
 approval, ForgeSoT owns intent, ForgeProbe owns monitoring.
 
-## Status: M3, fixture/fake-SSH proven (no real device yet)
+## Status: M4, mock/fixture/fake-SSH proven (no real device yet)
 
 | Milestone | Scope | Status |
 |---|---|---|
 | M1 | Engine, command catalogue, packs, Raw/TextFSM, sample test, verdict algebra, evidence, `forgecheck/1` contract, GUI + API | **Built, public** (0.1.0) |
 | M2 | Read-only SSH collection, device registry, pinned host keys, snapshots, compare | **Built** (0.2.0, fake-SSH labelled) |
 | M3 | Whole-router seeded packs (BGP/MP-BGP/OSPF/IPsec/GRE/health/management), Junos+FortiOS catalogue, YAML authoring, TextFSM parity corpus | **Built** (0.3.0, fixture/fake-SSH labelled); lab packet capture still owed |
-| M4 | ForgeCTM adapter: pack pinned into approval, pre/post gates | Gated |
+| M4 | ForgeCTM adapter: pack pinned into approval, pre/post gates, scoped adapter actor | **Built** (0.4.0, mock/fixture-labelled; ForgeCTM side in forgectm 0.6.0) |
 | M5 | Scheduled deep checks, ForgeProbe external tests, upgrade soak | Gated |
 
-**Honesty label: M3 is proven against fixture outputs and a fake
+**Honesty label: M4 is proven against a mock ForgeCTM client scenario (`scripts/e2e_m4.py`), fixture outputs and a fake
 `ssh` shim only.** Collection runs catalogue commands over SSH with
 pinned host keys, but every test so far used scripted fake
 EOS/IOS-XE/Junos/FortiOS outputs (`fixtures/whole-router/`, not
@@ -73,7 +73,26 @@ A service that is not configured is **NOT APPLICABLE** — never
 counted as PASS. A service present in pre but gone in post is
 FAIL/UNKNOWN, never silently N/A.
 
-## What M1+M2+M3 have
+## What M1+M2+M3+M4 have
+
+- **ForgeCTM adapter (M4)**: scoped `adapter` service actor —
+  create/read **own** runs, evaluate gates, evidence refs only;
+  cannot publish packs, read raw evidence, enroll host keys, write
+  devices, or ack warnings (ack is operator/admin, bound to
+  ForgeCTM approver/SoD roles, E1). Gate endpoint
+  `POST /api/check-runs/{id}/gate {action: submit|complete, ack}`
+  returns the full E1 decision (allowed / requires_ack /
+  rollback_offered-never-auto / stale-pre = UNKNOWN). Run docs
+  carry `pack_version`, approval pin with pack version, and
+  `evidence_ref` (links only, no credentials, no raw evidence).
+  Adapter contract accepts `intent_snapshot` (alias of `intent`)
+  and pins `pack_version` (mismatch = 409). Idempotent run create:
+  retry replays, no duplicate device hit. `forgecheck/1` unchanged
+  except additive fields. ForgeCTM side (attach/pre/post gates,
+  detach escape) lives in forgectm 0.6.0,
+  `docs/FORGEWITNESS-ADAPTER.md` there; both sides are
+  mock/fixture-tested, not yet against each other live or a real
+  device.
 
 - **Command catalogue**: 91 catalogue-only commands across EOS,
   IOS-XE, Junos (`show …`) and FortiOS (`get …`/`show …`): BGP peers
@@ -255,10 +274,11 @@ M2 collection, step by step (GUI Devices section does the same):
 ## Test
 
 ```bash
-cargo test                      # 27/27 (M1 9 + M2 10 + M3 8)
+cargo test                      # 32/32 (M1 9 + M2 10 + M3 8 + M4 5)
 python3 scripts/e2e_m1.py       # 54/54, both serve and --no-ui
 python3 scripts/e2e_m2.py       # 102/102, both serve and --no-ui, fake ssh
 python3 scripts/e2e_m3.py       # 60/60, both serve and --no-ui, fake ssh
+python3 scripts/e2e_m4.py       # 44/44, mock ForgeCTM adapter client, both modes
 python3 scripts/parity_diff.py  # optional: needs python textfsm, else OWED
 python3 scripts/hooks/check.py  # credential scan
 ```

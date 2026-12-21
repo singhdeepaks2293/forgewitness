@@ -76,8 +76,8 @@ def run_mode(port, no_ui, tmp):
             try:
                 s, v = req(port, "GET", "/api/health"); break
             except Exception: time.sleep(0.1)
-        check(f"{port} health 0.3.0 catalogue 91",
-              s == 200 and v["version"] == "0.3.0" and v["catalogue_entries"] == 91
+        check(f"{port} health 0.4.0 catalogue 91",
+              s == 200 and v["version"] == "0.4.0" and v["catalogue_entries"] == 91
               and v["vendors"] == ["eos", "iosxe", "junos", "fortios"], str(v))
         try:
             with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=5) as r:

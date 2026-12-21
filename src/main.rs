@@ -82,7 +82,9 @@ fn role_allowed(role: &str, action: &str) -> bool {
         "pack_write" => matches!(role, "admin" | "operator"),
         "run_create" => matches!(role, "admin" | "operator" | "adapter"),
         "raw_evidence" => matches!(role, "admin" | "operator"),
-        "gate_ack" => matches!(role, "admin" | "operator"),
+        "gate_ack" => matches!(role, "admin" | "operator"), // E1: ack bound to ForgeCTM approver/SoD; adapter never acks
+        "gate_evaluate" => matches!(role, "admin" | "operator" | "viewer" | "adapter"),
+        "evidence_refs" => matches!(role, "admin" | "operator" | "viewer" | "adapter"),
         "device_write" => matches!(role, "admin" | "operator"),
         "enroll" => matches!(role, "admin" | "operator"), // explicit audited operator action (A6); adapter/viewer never
         "collection_create" => matches!(role, "admin" | "operator" | "adapter"),
@@ -229,7 +231,8 @@ fn handle(st: &Arc<State>, text: &str) -> Resp {
             "catalogue_version":CATALOGUE_VERSION,"engine_version":ENGINE_VERSION,
             "evidence_key_configured": st.key.is_some(),
             "retention_days":{"raw":st.retention.0,"parsed":st.retention.1,"verdicts":st.retention.2},
-            "device_contact":"ssh-catalogue-only; M3 proven vs fixture/fake ssh shim, no real device verified","catalogue_entries":catalogue().len(),"vendors":VENDORS,"ssh_transport":"system-openssh-strict-hostkey"}));
+            "adapter":{"contract":CONTRACT,"actor_role":"adapter","can":["create/read own runs","evaluate gate without ack","evidence refs only"],"cannot":["publish packs","read raw evidence","enroll host keys","ack warnings"],"tier":"mock/fixture/fake-ssh proven; no real ForgeCTM/device verified"},
+            "device_contact":"ssh-catalogue-only; M4 proven vs mock/fixture/fake ssh shim, no real device verified","catalogue_entries":catalogue().len(),"vendors":VENDORS,"ssh_transport":"system-openssh-strict-hostkey"}));
     }
     let body_v: Value = if body.trim().is_empty() { json!({}) }
         else { match serde_json::from_str(&body) { Ok(v) => v, Err(e) => return err(400, &format!("bad json: {e}")) } };
@@ -403,11 +406,16 @@ fn handle(st: &Arc<State>, text: &str) -> Resp {
         }
         ("GET", ["api", "check-runs", id]) => {
             if let Err(r) = need("read") { return r; }
-            match load_run(st, id) { Some(doc) => jresp(200, doc), None => err(404, "run not found") }
+            match load_run(st, id) {
+                Some(doc) if adapter_may_access(&user, &doc) => jresp(200, doc),
+                Some(_) => err(403, "adapter actor may read only its own runs"),
+                None => err(404, "run not found") }
         }
         ("GET", ["api", "check-runs", id, "compare"]) => {
             if let Err(r) = need("read") { return r; }
             match load_run(st, id) {
+                Some(doc) if !adapter_may_access(&user, &doc) =>
+                    err(403, "adapter actor may read only its own runs"),
                 Some(doc) => {
                     let post = doc["results"].as_array().cloned().unwrap_or_default();
                     let pre_id = doc["approval_pin"]["pre_run_id"].as_str()
@@ -423,7 +431,14 @@ fn handle(st: &Arc<State>, text: &str) -> Resp {
             }
         }
         ("GET", ["api", "check-runs", id, "evidence"]) => {
-            if let Err(r) = need("read") { return r; }
+            if let Err(r) = need("evidence_refs") { return r; }
+            if user.role == "adapter" {
+                match load_run(st, id) {
+                    Some(doc) if adapter_may_access(&user, &doc) => {}
+                    Some(_) => return err(403, "adapter actor may read only its own runs"),
+                    None => return err(404, "run not found"),
+                }
+            }
             let raw_ok = role_allowed(&user.role, "raw_evidence");
             let db = st.db.lock().unwrap();
             let mut stmt = db.prepare("SELECT check_name,hash,redacted_enc,parsed,verdict FROM evidence WHERE run_id=?1").unwrap();
@@ -451,6 +466,13 @@ fn handle(st: &Arc<State>, text: &str) -> Resp {
         }
         ("POST", ["api", "check-runs", id, "cancel"]) => {
             if let Err(r) = need("run_create") { return r; }
+            if user.role == "adapter" {
+                match load_run(st, id) {
+                    Some(doc) if adapter_may_access(&user, &doc) => {}
+                    Some(_) => return err(403, "adapter actor may cancel only its own runs"),
+                    None => return err(404, "run not found"),
+                }
+            }
             let db = st.db.lock().unwrap();
             let _ = db.execute("INSERT INTO run_control(run_id,cancel) VALUES(?1,1) ON CONFLICT(run_id) DO UPDATE SET cancel=1",
                 params![id]);
@@ -461,16 +483,42 @@ fn handle(st: &Arc<State>, text: &str) -> Resp {
             jresp(200, json!({"id":id,"cancelled":n>0,"note":"completed fixture runs cannot cancel"}))
         }
         ("POST", ["api", "check-runs", id, "gate"]) => {
-            if let Err(r) = need("gate_ack") { return r; }
+            // M4 E1: any authenticated role (incl. adapter) may
+            // *evaluate* the gate; only operator/admin may *ack*
+            // PASS_WITH_WARNINGS (bound to ForgeCTM approver/SoD).
+            if let Err(r) = need("gate_evaluate") { return r; }
+            let ack = body_v.get("ack").and_then(|v| v.as_bool()).unwrap_or(false);
+            if ack && !role_allowed(&user.role, "gate_ack") {
+                audit(st, &user.name, "gate-ack-denied", &format!("{id} role={}", user.role));
+                return err(403, "warning acknowledgement requires operator/admin (ForgeCTM approver/SoD); adapter/viewer cannot ack");
+            }
+            let action = body_v.get("action").and_then(|v| v.as_str()).unwrap_or("submit");
+            if !matches!(action, "submit" | "complete") {
+                return err(400, "action submit|complete");
+            }
             match load_run(st, id) {
+                Some(doc) if !adapter_may_access(&user, &doc) =>
+                    err(403, "adapter actor may evaluate only its own runs"),
                 Some(doc) => {
-                    let ack = body_v.get("ack").and_then(|v| v.as_bool()).unwrap_or(false);
-                    let action = body_v.get("action").and_then(|v| v.as_str()).unwrap_or("submit");
                     let overall = doc["overall"].as_str().unwrap_or("UNKNOWN");
-                    let allowed = gate_allows(overall, ack);
-                    audit(st, &user.name, &format!("gate-{action}"), &format!("{id} overall={overall} ack={ack} allowed={allowed}"));
-                    jresp(200, json!({"run_id":id,"action":action,"overall":overall,"ack":ack,
-                        "allowed":allowed,"rollback_offered": !allowed && action=="complete"}))
+                    // Stale pre baseline cannot open the submit gate.
+                    let age = now() - doc["created"].as_i64().unwrap_or(0);
+                    let stale = action == "submit" && doc["stage"].as_str() == Some("pre")
+                        && age > PRE_RUN_TTL_SECS;
+                    let effective = if stale { "UNKNOWN" } else { overall };
+                    let mut decision = gate_decision(effective, action, ack);
+                    decision["run_id"] = json!(id);
+                    decision["stage"] = doc["stage"].clone();
+                    decision["stale_pre_baseline"] = json!(stale);
+                    decision["run_age_secs"] = json!(age);
+                    decision["freshness_ttl_secs"] = json!(PRE_RUN_TTL_SECS);
+                    decision["evidence_ref"] = evidence_ref(id);
+                    decision["ack_actor"] = if ack { json!(user.name) } else { Value::Null };
+                    decision["ack_reason"] = body_v.get("ack_reason").cloned().unwrap_or(Value::Null);
+                    let allowed = decision["allowed"].as_bool().unwrap_or(false);
+                    audit(st, &user.name, &format!("gate-{action}"),
+                          &format!("{id} overall={overall} effective={effective} ack={ack} allowed={allowed} stale={stale}"));
+                    jresp(200, decision)
                 }
                 None => err(404, "run not found"),
             }
@@ -641,10 +689,20 @@ fn handle(st: &Arc<State>, text: &str) -> Resp {
         }
         ("GET", ["api", "collection-runs", id]) => {
             if let Err(r) = need("read") { return r; }
-            match load_run(st, id) { Some(doc) => jresp(200, doc), None => err(404, "collection run not found") }
+            match load_run(st, id) {
+                Some(doc) if adapter_may_access(&user, &doc) => jresp(200, doc),
+                Some(_) => err(403, "adapter actor may read only its own runs"),
+                None => err(404, "collection run not found") }
         }
         ("POST", ["api", "collection-runs", id, "cancel"]) => {
             if let Err(r) = need("collection_create") { return r; }
+            if user.role == "adapter" {
+                match load_run(st, id) {
+                    Some(doc) if adapter_may_access(&user, &doc) => {}
+                    Some(_) => return err(403, "adapter actor may cancel only its own runs"),
+                    None => return err(404, "collection run not found"),
+                }
+            }
             let db = st.db.lock().unwrap();
             let _ = db.execute("INSERT INTO run_control(run_id,cancel) VALUES(?1,1) ON CONFLICT(run_id) DO UPDATE SET cancel=1",
                 params![id]);
@@ -692,6 +750,11 @@ fn handle(st: &Arc<State>, text: &str) -> Resp {
         }
         _ => err(404, "route not found"),
     }
+}
+/// M4 adapter scoping: the adapter actor reads/cancels only runs it
+/// created; human roles are unrestricted.
+fn adapter_may_access(user: &User, doc: &Value) -> bool {
+    user.role != "adapter" || doc["actor"].as_str() == Some(user.name.as_str())
 }
 fn load_run(st: &State, id: &str) -> Option<Value> {
     let db = st.db.lock().unwrap();
@@ -763,23 +826,33 @@ fn create_run(st: &State, user: &User, body_v: &Value) -> Resp {
         if let Ok(doc) = db.query_row("SELECT doc FROM runs WHERE idempotency_key=?1", params![idem],
             |r| r.get::<_, String>(0)) {
             let mut v: Value = serde_json::from_str(&doc).unwrap();
+            if !adapter_may_access(user, &v) {
+                return err(403, "adapter actor may replay only its own runs");
+            }
             v["idempotent_replay"] = json!(true);
             return jresp(200, v);
         }
     }
     let pack_id = body_v.get("pack_id").and_then(|v| v.as_str()).unwrap_or("");
-    let (pack_doc, stored_hash) = {
+    let (pack_doc, stored_hash, pack_version) = {
         let db = st.db.lock().unwrap();
-        match db.query_row("SELECT doc,hash FROM packs WHERE id=?1", params![pack_id],
-            |r| Ok((r.get::<_,String>(0)?, r.get::<_,String>(1)?))) {
+        match db.query_row("SELECT doc,hash,version FROM packs WHERE id=?1", params![pack_id],
+            |r| Ok((r.get::<_,String>(0)?, r.get::<_,String>(1)?, r.get::<_,i64>(2)?))) {
             Ok(x) => x, Err(_) => return err(404, "pack not found"),
         }
     };
     if let Some(h) = body_v.get("pack_hash").and_then(|v| v.as_str()) {
         if h != stored_hash { return err(409, "pack_hash mismatch: approval pin invalid"); }
     }
+    if let Some(v) = body_v.get("pack_version").and_then(|v| v.as_i64()) {
+        if v != pack_version { return err(409, "pack_version mismatch: approval pin invalid"); }
+    }
     let pack: Value = serde_json::from_str(&pack_doc).unwrap();
-    let intent = match resolve_intent(&pack, body_v.get("intent").unwrap_or(&json!({}))) {
+    // forgecheck/1 adapter contract names it intent_snapshot; intent
+    // remains accepted (additive alias, same resolution/validation).
+    let intent_in = body_v.get("intent_snapshot").or_else(|| body_v.get("intent"))
+        .cloned().unwrap_or_else(|| json!({}));
+    let intent = match resolve_intent(&pack, &intent_in) {
         Ok(i) => i, Err(e) => return err(400, &e),
     };
     let values: Map<String, Value> = intent["values"].as_object().cloned().unwrap_or_default();
@@ -804,19 +877,22 @@ fn create_run(st: &State, user: &User, body_v: &Value) -> Resp {
     let device = body_v.get("device").and_then(|v| v.as_str()).unwrap_or("fixture-device");
     let correlation = body_v.get("correlation").and_then(|v| v.as_str());
     let run_id = format!("run-{}", &sha256_hex(idem)[..16]);
-    let pin = approval_pin(pack_id, &stored_hash, &intent,
+    let pin = approval_pin_versioned(pack_id, Some(pack_version), &stored_hash, &intent,
         body_v.get("pre_run_id").and_then(|v| v.as_str()), device, correlation);
     // Evidence: redacted already in results; encrypt before persist.
     let doc = json!({
         "id": run_id, "contract": CONTRACT, "tier": TIER, "status": "COMPLETED",
         "lifecycle": ["QUEUED","RUNNING","CONVERGING","SOAK","COMPLETED","FAILED","CANCELLED","EXPIRED"],
         "stage": stage, "device": device, "correlation": correlation,
-        "pack_id": pack_id, "pack_hash": stored_hash, "approval_pin": pin,
+        "pack_id": pack_id, "pack_version": pack_version, "pack_hash": stored_hash, "approval_pin": pin,
         "intent": intent, "overall": overall, "counts": counts(&results),
+        "evidence_ref": evidence_ref(&run_id),
         "gate": {"submit_allowed_no_ack": gate_allows(&overall, false),
                  "submit_allowed_with_ack": gate_allows(&overall, true),
                  "complete_allowed_no_ack": gate_allows(&overall, false),
                  "complete_allowed_with_ack": gate_allows(&overall, true),
+                 "submit": gate_decision(&overall, "submit", false),
+                 "complete": gate_decision(&overall, "complete", false),
                  "rollback_offered": overall=="FAIL" || overall=="UNKNOWN"},
         "results": results.iter().map(|r| json!({"name":r.name,"verdict":r.verdict,"on_fail":r.on_fail,
             "command":r.command,"catalogue_id":r.catalogue_id,"expected":r.expected,"actual":r.actual,
@@ -937,6 +1013,9 @@ fn create_collection_run(st: &Arc<State>, user: &User, body_v: &Value) -> Resp {
         if let Ok(doc) = db.query_row("SELECT doc FROM runs WHERE idempotency_key=?1",
             params![idem], |r| r.get::<_, String>(0)) {
             let mut v: Value = serde_json::from_str(&doc).unwrap();
+            if !adapter_may_access(user, &v) {
+                return err(403, "adapter actor may replay only its own runs");
+            }
             v["idempotent_replay"] = json!(true);
             return jresp(200, v);
         }
@@ -946,21 +1025,26 @@ fn create_collection_run(st: &Arc<State>, user: &User, body_v: &Value) -> Resp {
         Some(d) => d, None => return err(404, "device not found"),
     };
     let pack_id = body_v.get("pack_id").and_then(|v| v.as_str()).unwrap_or("");
-    let (pack_doc, stored_hash) = {
+    let (pack_doc, stored_hash, pack_version) = {
         let db = st.db.lock().unwrap();
-        match db.query_row("SELECT doc,hash FROM packs WHERE id=?1", params![pack_id],
-            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))) {
+        match db.query_row("SELECT doc,hash,version FROM packs WHERE id=?1", params![pack_id],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?))) {
             Ok(x) => x, Err(_) => return err(404, "pack not found"),
         }
     };
     if let Some(h) = body_v.get("pack_hash").and_then(|v| v.as_str()) {
         if h != stored_hash { return err(409, "pack_hash mismatch: approval pin invalid"); }
     }
+    if let Some(v) = body_v.get("pack_version").and_then(|v| v.as_i64()) {
+        if v != pack_version { return err(409, "pack_version mismatch: approval pin invalid"); }
+    }
     let pack: Value = serde_json::from_str(&pack_doc).unwrap();
     if pack["vendor"].as_str() != Some(device.vendor.as_str()) {
         return err(400, "pack vendor does not match device vendor");
     }
-    let intent = match resolve_intent(&pack, body_v.get("intent").unwrap_or(&json!({}))) {
+    let intent_in = body_v.get("intent_snapshot").or_else(|| body_v.get("intent"))
+        .cloned().unwrap_or_else(|| json!({}));
+    let intent = match resolve_intent(&pack, &intent_in) {
         Ok(i) => i, Err(e) => return err(400, &e),
     };
     let stage = body_v.get("stage").and_then(|v| v.as_str()).unwrap_or("health");
@@ -978,7 +1062,8 @@ fn create_collection_run(st: &Arc<State>, user: &User, body_v: &Value) -> Resp {
         "id": run_id, "contract": CONTRACT, "tier": TIER, "kind": "collection",
         "status": "QUEUED", "stage": stage, "device": device.name,
         "device_id": device.id, "correlation": correlation,
-        "pack_id": pack_id, "pack_hash": stored_hash,
+        "pack_id": pack_id, "pack_version": pack_version, "pack_hash": stored_hash,
+        "evidence_ref": evidence_ref(&run_id),
         "pre_run_id": body_v.get("pre_run_id").cloned().unwrap_or(Value::Null),
         "intent": intent, "overall": "UNKNOWN", "results": [],
         "convergence": {"timeout_secs": timeout_secs, "poll_interval_ms": poll_ms, "attempts": 0},
@@ -999,7 +1084,7 @@ fn create_collection_run(st: &Arc<State>, user: &User, body_v: &Value) -> Resp {
           &format!("{run_id} device={} pack={pack_id} stage={stage}", device.name));
     let job = CollectionJob {
         run_id: run_id.clone(), device, pack, pack_id: pack_id.into(),
-        pack_hash: stored_hash, intent, stage: stage.into(),
+        pack_hash: stored_hash, pack_version, intent, stage: stage.into(),
         correlation, body: body_v.clone(),
         timeout_secs, poll_ms, cmd_timeout, actor: user.name.clone(),
     };
@@ -1026,7 +1111,7 @@ fn create_collection_run(st: &Arc<State>, user: &User, body_v: &Value) -> Resp {
 }
 struct CollectionJob {
     run_id: String, device: Device, pack: Value, pack_id: String,
-    pack_hash: String, intent: Value, stage: String,
+    pack_hash: String, pack_version: i64, intent: Value, stage: String,
     correlation: Option<String>, body: Value,
     timeout_secs: u64, poll_ms: u64, cmd_timeout: u64, actor: String,
 }
@@ -1079,7 +1164,7 @@ fn execute_collection(st: &Arc<State>, job: CollectionJob) {
             break (results, overall, "CANCELLED", fatal);
         }
     };
-    let pin = approval_pin(&job.pack_id, &job.pack_hash, &job.intent,
+    let pin = approval_pin_versioned(&job.pack_id, Some(job.pack_version), &job.pack_hash, &job.intent,
         pre_run_id.as_deref(), &job.device.name, job.correlation.as_deref());
     let snapshot_id = format!("snap-{}", &sha256_hex(&job.run_id)[..16]);
     let result_docs: Vec<Value> = results.iter().map(|r| json!({
@@ -1093,13 +1178,16 @@ fn execute_collection(st: &Arc<State>, job: CollectionJob) {
         "id": job.run_id, "contract": CONTRACT, "tier": TIER, "kind": "collection",
         "status": status, "stage": job.stage, "device": job.device.name,
         "device_id": job.device.id, "correlation": job.correlation,
-        "pack_id": job.pack_id, "pack_hash": job.pack_hash,
+        "pack_id": job.pack_id, "pack_version": job.pack_version, "pack_hash": job.pack_hash,
+        "evidence_ref": evidence_ref(&job.run_id),
         "approval_pin": pin, "pre_run_id": pre_run_id,
         "intent": job.intent, "overall": overall, "counts": counts(&results),
         "gate": {"submit_allowed_no_ack": gate_allows(&overall, false),
                  "submit_allowed_with_ack": gate_allows(&overall, true),
                  "complete_allowed_no_ack": gate_allows(&overall, false),
                  "complete_allowed_with_ack": gate_allows(&overall, true),
+                 "submit": gate_decision(&overall, "submit", false),
+                 "complete": gate_decision(&overall, "complete", false),
                  "rollback_offered": overall == "FAIL" || overall == "UNKNOWN"},
         "results": result_docs, "snapshot_id": snapshot_id,
         "convergence": {"timeout_secs": job.timeout_secs,

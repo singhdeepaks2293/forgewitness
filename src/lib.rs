@@ -1,9 +1,10 @@
 //! ForgeWitness core: catalogue-only commands, pack model, Raw/TextFSM
 //! engine, verdict algebra, compare, redaction (M1), read-only SSH
-//! collection with pinned host keys (M2, src/collect.rs), plus M3
+//! collection with pinned host keys (M2, src/collect.rs), M3
 //! whole-router seeded packs, Junos/FortiOS catalogue, YAML authoring
-//! and a TextFSM parity corpus. Proven against fixture/fake-ssh only;
-//! no real device contact is claimed.
+//! and a TextFSM parity corpus, plus M4 ForgeCTM adapter gate
+//! semantics + scoped adapter actor (mock/fixture/fake-ssh proven).
+//! No real device contact is claimed.
 //! Plan: docs/plan-v2.2.md (11A/11B/11C normative).
 pub mod collect;
 pub mod seeded;
@@ -18,7 +19,7 @@ use std::collections::BTreeMap;
 pub const CONTRACT: &str = "forgecheck/1"; // name-independent wire id (E2)
 pub const CATALOGUE_VERSION: &str = "catalogue/2"; // M3: Junos/FortiOS + MP-BGP/IPsec/GRE/health
 pub const ENGINE_VERSION: &str = "forgewitness-engine/2 textfsm-subset/1";
-pub const VERSION: &str = "0.3.0";
+pub const VERSION: &str = "0.4.0";
 pub const TIER: &str = "fake-ssh"; // M3 proven vs fixture/fake ssh shim; no real device verified
 pub const FRESHNESS_TTL_SECS: i64 = 900; // inventory/intent N/A source (P1-c)
 pub const PRE_RUN_TTL_SECS: i64 = 3600;
@@ -732,6 +733,57 @@ pub fn gate_allows(overall: &str, ack: bool) -> bool {
         _ => false,
     }
 }
+/// Full E1 gate decision for adapter use (M4). PASS allows;
+/// PASS_WITH_WARNINGS allows only with an audited acknowledgement by
+/// a human operator/admin (bound to ForgeCTM approval/SoD roles) —
+/// the adapter machine actor can evaluate but can never ack itself;
+/// FAIL/UNKNOWN (incl. adapter down/timeout mapped to UNKNOWN by the
+/// caller) never allow, and complete-action failure only *offers*
+/// rollback, never triggers it.
+pub fn gate_decision(overall: &str, action: &str, ack: bool) -> Value {
+    let allowed = gate_allows(overall, ack);
+    json!({
+        "contract": CONTRACT, "action": action, "overall": overall,
+        "allowed": allowed, "ack": ack,
+        "requires_ack": overall == "PASS_WITH_WARNINGS" && !ack,
+        "ack_actor_role": "operator|admin (ForgeCTM approver/admin, SoD); adapter actor cannot ack",
+        "rollback_offered": !allowed && action == "complete",
+        "auto_rollback": false, "auto_ticket": false,
+        "reason": match (overall, allowed) {
+            ("PASS", _) => "PASS: gate open",
+            ("PASS_WITH_WARNINGS", true) => "PASS_WITH_WARNINGS with audited acknowledgement: gate open",
+            ("PASS_WITH_WARNINGS", false) => "PASS_WITH_WARNINGS: audited acknowledgement required, never silent PASS",
+            ("FAIL", _) => "FAIL: gate closed",
+            _ => "UNKNOWN: gate closed (adapter down/timeout/stale also map here; no silent fallback)",
+        },
+    })
+}
+/// Adapter actor scoping matrix (M4, plan A6/E1). The scoped service
+/// actor ForgeCTM uses may create/read runs and evaluate gates
+/// without ack; it can never publish packs, read raw evidence,
+/// enroll host keys, write devices, or ack warnings.
+pub fn adapter_actor_allowed(action: &str) -> bool {
+    matches!(action,
+        "read" | "run_create" | "collection_create" | "gate_evaluate" | "evidence_refs")
+}
+/// Deterministic idempotency key for adapter pre/post submission:
+/// a retry of the same pinned plan/stage/device replays the stored
+/// run instead of re-hitting the device.
+pub fn adapter_idempotency_key(correlation: &str, stage: &str, device: &str,
+                               pack_hash: &str, intent_hash: &str) -> String {
+    format!("adapter-{}", &sha256_hex(&format!(
+        "{correlation}|{stage}|{device}|{pack_hash}|{intent_hash}"))[..32])
+}
+/// Evidence by reference only: links carry no credentials and no raw
+/// evidence; ForgeWitness stays the evidence owner.
+pub fn evidence_ref(run_id: &str) -> Value {
+    json!({"run_id": run_id,
+           "evidence_url": format!("/api/check-runs/{run_id}/evidence"),
+           "compare_url": format!("/api/check-runs/{run_id}/compare"),
+           "run_url": format!("/api/check-runs/{run_id}"),
+           "raw_evidence_included": false,
+           "note": "reference only; authenticate to ForgeWitness to view redacted evidence"})
+}
 pub fn counts(results: &[CheckResult]) -> Value {
     let mut m = BTreeMap::new();
     for r in results { *m.entry(r.verdict.clone()).or_insert(0) += 1; }
@@ -740,8 +792,13 @@ pub fn counts(results: &[CheckResult]) -> Value {
 }
 /// Approval pin structure (A5) + P1 annotations.
 pub fn approval_pin(pack_id: &str, pack_hash: &str, intent: &Value, pre_run_id: Option<&str>, device: &str, correlation: Option<&str>) -> Value {
+    approval_pin_versioned(pack_id, None, pack_hash, intent, pre_run_id, device, correlation)
+}
+/// M4 additive: pin also carries pack_version (forgecheck/1 unchanged
+/// otherwise; old pins without it remain readable).
+pub fn approval_pin_versioned(pack_id: &str, pack_version: Option<i64>, pack_hash: &str, intent: &Value, pre_run_id: Option<&str>, device: &str, correlation: Option<&str>) -> Value {
     json!({
-        "contract": CONTRACT, "pack_id": pack_id, "pack_hash": pack_hash,
+        "contract": CONTRACT, "pack_id": pack_id, "pack_version": pack_version, "pack_hash": pack_hash,
         "intent_snapshot": intent, "intent_hash": sha256_hex(&canonical(intent)),
         "pre_run_id": pre_run_id, "pre_run_ttl_secs": PRE_RUN_TTL_SECS,
         "freshness_ttl_secs": FRESHNESS_TTL_SECS,
@@ -866,6 +923,6 @@ pub fn openapi() -> Value {
     }
     json!({"openapi": "3.0.0",
         "info": {"title": "ForgeWitness", "version": VERSION,
-                 "description": "contract forgecheck/1 (name-independent), tier=fake-ssh, M3 whole-router seeded packs + EOS/IOS-XE/Junos/FortiOS catalogue + YAML authoring, fixture/fake-ssh proven, no real device verified"},
+                 "description": "contract forgecheck/1 (name-independent, additive only), tier=fake-ssh, M4 ForgeCTM adapter gate semantics + scoped adapter actor, mock/fixture/fake-ssh proven, no real device verified"},
         "paths": Value::Object(p)})
 }
