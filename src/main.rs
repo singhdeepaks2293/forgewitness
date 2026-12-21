@@ -229,7 +229,7 @@ fn handle(st: &Arc<State>, text: &str) -> Resp {
             "catalogue_version":CATALOGUE_VERSION,"engine_version":ENGINE_VERSION,
             "evidence_key_configured": st.key.is_some(),
             "retention_days":{"raw":st.retention.0,"parsed":st.retention.1,"verdicts":st.retention.2},
-            "device_contact":"ssh-catalogue-only; M2 proven vs fake ssh shim, no real device verified","ssh_transport":"system-openssh-strict-hostkey"}));
+            "device_contact":"ssh-catalogue-only; M3 proven vs fixture/fake ssh shim, no real device verified","catalogue_entries":catalogue().len(),"vendors":VENDORS,"ssh_transport":"system-openssh-strict-hostkey"}));
     }
     let body_v: Value = if body.trim().is_empty() { json!({}) }
         else { match serde_json::from_str(&body) { Ok(v) => v, Err(e) => return err(400, &format!("bad json: {e}")) } };
@@ -266,6 +266,91 @@ fn handle(st: &Arc<State>, text: &str) -> Resp {
         ("POST", ["api", "packs", "test-sample"]) => {
             if let Err(r) = need("pack_write") { return r; }
             test_sample(&body_v)
+        }
+        // ---- M3: seeded whole-router packs + YAML authoring ----
+        ("GET", ["api", "packs", "seeded"]) => {
+            if let Err(r) = need("read") { return r; }
+            jresp(200, seeded::seeded_catalogue())
+        }
+        ("POST", ["api", "packs", "seeded", vendor]) => {
+            if let Err(r) = need("pack_write") { return r; }
+            let pack = match seeded::whole_router_pack(vendor) {
+                Some(p) => p, None => return err(404, "unknown vendor (eos|iosxe|junos|fortios)"),
+            };
+            let normalized = match validate_pack(&pack) { Ok(n) => n, Err(e) => return err(500, &e) };
+            let hash = pack_hash(&normalized);
+            // Idempotent seeding: same hash already published -> return it.
+            {
+                let db = st.db.lock().unwrap();
+                if let Ok((id, version)) = db.query_row(
+                    "SELECT id,version FROM packs WHERE hash=?1", params![hash],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))) {
+                    return jresp(200, json!({"id": id, "version": version, "hash": hash,
+                        "vendor": vendor, "seeded": true, "already_seeded": true,
+                        "checks": normalized["checks"].as_array().map(|a| a.len()),
+                        "services": seeded::SERVICES, "tier": TIER}));
+                }
+            }
+            let name = normalized["name"].as_str().unwrap().to_string();
+            let db = st.db.lock().unwrap();
+            let version: i64 = db.query_row("SELECT COALESCE(MAX(version),0)+1 FROM packs WHERE name=?1",
+                params![name], |r| r.get(0)).unwrap_or(1);
+            let id = format!("pack-{}-v{}", &hash[..12], version);
+            match db.execute("INSERT INTO packs(id,name,version,hash,doc,created,actor) VALUES(?1,?2,?3,?4,?5,?6,?7)",
+                params![id, name, version, hash, canonical(&normalized), now(), user.name]) {
+                Ok(_) => { drop(db); audit(st, &user.name, "pack-seed-whole-router",
+                               &format!("{id} vendor={vendor}"));
+                           jresp(201, json!({"id": id, "version": version, "hash": hash,
+                               "vendor": vendor, "seeded": true, "already_seeded": false,
+                               "checks": normalized["checks"].as_array().map(|a| a.len()),
+                               "services": seeded::SERVICES, "tier": TIER})) }
+                Err(e) => err(409, &e.to_string()),
+            }
+        }
+        ("POST", ["api", "packs", "validate-yaml"]) => {
+            if let Err(r) = need("pack_write") { return r; }
+            let text = body_v.get("yaml").and_then(|v| v.as_str()).unwrap_or("");
+            match pack_from_yaml(text).and_then(|p| validate_pack(&p)) {
+                Ok(n) => jresp(200, json!({"valid": true, "hash": pack_hash(&n), "pack": n})),
+                Err(e) => err(400, &e),
+            }
+        }
+        ("POST", ["api", "packs", "import-yaml"]) => {
+            if let Err(r) = need("pack_write") { return r; }
+            let text = body_v.get("yaml").and_then(|v| v.as_str()).unwrap_or("");
+            let parsed = match pack_from_yaml(text) { Ok(p) => p, Err(e) => return err(400, &e) };
+            let normalized = match validate_pack(&parsed) { Ok(n) => n, Err(e) => return err(400, &e) };
+            let hash = pack_hash(&normalized);
+            let name = normalized["name"].as_str().unwrap().to_string();
+            let db = st.db.lock().unwrap();
+            let version: i64 = db.query_row("SELECT COALESCE(MAX(version),0)+1 FROM packs WHERE name=?1",
+                params![name], |r| r.get(0)).unwrap_or(1);
+            let id = format!("pack-{}-v{}", &hash[..12], version);
+            match db.execute("INSERT INTO packs(id,name,version,hash,doc,created,actor) VALUES(?1,?2,?3,?4,?5,?6,?7)",
+                params![id, name, version, hash, canonical(&normalized), now(), user.name]) {
+                Ok(_) => { drop(db); audit(st, &user.name, "pack-import-yaml", &id);
+                           jresp(201, json!({"id": id, "version": version, "hash": hash, "tier": TIER})) }
+                Err(e) => err(409, &e.to_string()),
+            }
+        }
+        ("GET", ["api", "packs", id, "export-yaml"]) => {
+            if let Err(r) = need("read") { return r; }
+            let doc = {
+                let db = st.db.lock().unwrap();
+                db.query_row("SELECT doc FROM packs WHERE id=?1", params![id],
+                    |r| r.get::<_, String>(0)).ok()
+            };
+            match doc {
+                Some(doc) => {
+                    let pack: Value = serde_json::from_str(&doc).unwrap();
+                    audit(st, &user.name, "pack-export-yaml", id);
+                    match pack_to_yaml(&pack) {
+                        Ok(y) => (200, "text/yaml; charset=utf-8", y),
+                        Err(e) => err(500, &e),
+                    }
+                }
+                None => err(404, "pack not found"),
+            }
         }
         ("GET", ["api", "packs"]) => {
             if let Err(r) = need("read") { return r; }
@@ -628,10 +713,30 @@ fn test_sample(body_v: &Value) -> Resp {
     jresp(200, json!({"tier":TIER,"overall":overall,"counts":counts(&results),
         "defaults_used":intent["defaults_used"],"results":results}))
 }
+/// Effective selectors: explicit per-check selectors win; otherwise
+/// `configured_services` auto-includes only configured services (M3
+/// whole-router selector, A3). Source/timestamp make N/A auditable
+/// and stale sources UNKNOWN in the engine.
+fn effective_selectors(pack: &Value, body_v: &Value) -> Map<String, Value> {
+    let mut selectors = Map::new();
+    if let Some(configured) = body_v.get("configured_services").and_then(|v| v.as_array()) {
+        let configured: Vec<String> = configured.iter()
+            .filter_map(|v| v.as_str().map(|s| s.to_string())).collect();
+        let source = body_v.get("selector_source").and_then(|v| v.as_str())
+            .unwrap_or("configured_services");
+        let ts = body_v.get("selector_source_ts").and_then(|v| v.as_i64())
+            .unwrap_or_else(now);
+        selectors = seeded::selectors_for_services(pack, &configured, source, ts);
+    }
+    if let Some(explicit) = body_v.get("selectors").and_then(|v| v.as_object()) {
+        for (k, v) in explicit { selectors.insert(k.clone(), v.clone()); }
+    }
+    selectors
+}
 fn run_checks(pack: &Value, values: &Map<String, Value>, body_v: &Value) -> Vec<CheckResult> {
     let samples = body_v.get("samples").and_then(|v| v.as_object()).cloned().unwrap_or_default();
     let pre = body_v.get("pre_samples").and_then(|v| v.as_object()).cloned().unwrap_or_default();
-    let selectors = body_v.get("selectors").and_then(|v| v.as_object()).cloned().unwrap_or_default();
+    let selectors = effective_selectors(pack, body_v);
     let stage = body_v.get("stage").and_then(|v| v.as_str()).unwrap_or("health");
     pack["checks"].as_array().cloned().unwrap_or_default().iter()
         .filter(|c| {
@@ -933,7 +1038,7 @@ fn update_run_doc(st: &State, run_id: &str, doc: &Value, status: &str, overall: 
 fn execute_collection(st: &Arc<State>, job: CollectionJob) {
     let key = match &st.key { Some(k) => *k, None => return };
     let values: Map<String, Value> = job.intent["values"].as_object().cloned().unwrap_or_default();
-    let selectors = job.body.get("selectors").and_then(|v| v.as_object()).cloned().unwrap_or_default();
+    let selectors = effective_selectors(&job.pack, &job.body);
     let pre_run_id = job.body.get("pre_run_id").and_then(|v| v.as_str()).map(|s| s.to_string());
     let pre_samples = pre_run_id.as_deref().map(|id| pre_samples_for(st, id)).unwrap_or_default();
     let checks: Vec<Value> = job.pack["checks"].as_array().cloned().unwrap_or_default().into_iter()
@@ -1146,11 +1251,15 @@ fn collect_attempt(st: &Arc<State>, job: &CollectionJob, checks: &[Value],
                 continue;
             }
         };
+        // Catalogue pagination exception applied in-session, audited.
+        let session_setup = entry.pagination_exception.as_deref();
         audit(st, &job.actor, "ssh-collect",
-              &format!("{} device={} catalogue_id={} command={}",
-                       job.run_id, job.device.name, cat_id, command));
-        match collect_command(&cfg, &cred, job.device.host_key_fingerprint.as_deref(),
-                              &command, &cancel) {
+              &format!("{} device={} catalogue_id={} command={} session_setup={}",
+                       job.run_id, job.device.name, cat_id, command,
+                       session_setup.unwrap_or("none")));
+        match collect_command_with_setup(&cfg, &cred,
+                              job.device.host_key_fingerprint.as_deref(),
+                              session_setup, &command, &cancel) {
             Ok(output) => {
                 any_success = true;
                 let pre = pre_samples.get(&name).map(|s| s.as_str());

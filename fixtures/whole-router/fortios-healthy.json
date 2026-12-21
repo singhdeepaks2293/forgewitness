@@ -1,0 +1,24 @@
+{
+ "vendor": "fortios",
+ "label": "scripted fixture outputs for fake-ssh; not byte-exact vendor output",
+ "outputs": {
+  "get system status": "FortiOS 7.4.0\n",
+  "get system interface port1": "port1 up connected\ninput errors: 0 output errors: 0\n",
+  "get system interface": "port1 up connected\nport2 up connected\n",
+  "get router info bgp summary": "10.0.0.1 4 65001 100 100 5 0 0 01:00:00 Established 1240\n",
+  "get router info bgp neighbors 10.0.0.1 received-routes": "10.1.0.0/24 via 10.0.0.1\n10.2.0.0/24 via 10.0.0.1\n",
+  "get router info bgp neighbors 10.0.0.1 advertised-routes": "10.3.0.0/24 via 10.0.0.254\n",
+  "get router info6 bgp summary": "10.0.0.1 4 65001 100 100 5 0 0 01:00:00 Established 1240\n",
+  "get router info ospf neighbor": "10.0.0.2 1 Full/DR 00:00:30 10.0.0.2 port1\n",
+  "get router info routing-table ospf": "O 10.4.0.0/24 via 10.0.0.2\n",
+  "get router info routing-table details 0.0.0.0/0": "S 0.0.0.0/0 via 10.0.0.254\n",
+  "get vpn ipsec tunnel summary": "IPsec tunnel ipsec1 up established\n",
+  "get vpn ipsec stats tunnel ipsec1": "encrypt packets: 12345 decrypt packets: 12000\n",
+  "get system gre-tunnel": "gre1 up\ninput packets: 5000 output packets: 4800\n",
+  "get system performance status": "CPU utilization: 12% Memory utilization: 40%\n",
+  "get system ntp status": "NTP synchronized, stratum 3\n",
+  "get system snmp sysinfo": "SNMP sysinfo enabled\n",
+  "get log syslogd setting": "syslog server 10.0.0.10 enabled\n",
+  "get system global": "admin-ssh-port: 22 ssh enabled\n"
+ }
+}

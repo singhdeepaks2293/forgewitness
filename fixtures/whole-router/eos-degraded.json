@@ -1,0 +1,13 @@
+{
+ "vendor": "eos",
+ "label": "degraded overrides over healthy fixture",
+ "outputs": {
+  "show ip bgp summary": "10.0.0.1 4 65001 100 100 5 0 0 01:00:00 Active 0\n",
+  "show bgp vpn-ipv4 summary": "10.0.0.1 4 65001 100 100 5 0 0 01:00:00 Active 0\n",
+  "show ip ospf neighbor": "10.0.0.2 1 Init/DR 00:00:30 10.0.0.2 Ethernet1/1\n",
+  "show ip route 0.0.0.0/0": "% Network not in table\n",
+  "show ipsec sa detail": "encrypt packets: 0 decrypt packets: 0\n",
+  "show interfaces Tunnel0": "Tunnel0 is down, line protocol is down\ninput packets: 5000 output packets: 4800\n",
+  "show processes top once": "Cpu utilization: 97% memory used: 40%\n"
+ }
+}

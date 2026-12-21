@@ -1,0 +1,203 @@
+{
+ "label": "TextFSM parity corpus: vendor sample outputs x templates -> expected tables. Scripted fixture outputs, not ntc-templates/real-device corpus.",
+ "normalization": "[] vs [\"\"] normalized (empty-string list entries dropped); scalars stay \"\"",
+ "cases": [
+  {
+   "name": "eos-bgp-summary",
+   "vendor": "eos",
+   "builtin": "eos_bgp_summary",
+   "input": "10.0.0.1 4 65001 100 100 5 0 0 01:00:00 Established 1240\n10.0.0.2 4 65002 90 90 5 0 0 02:00:00 Established 300\n",
+   "expected": [
+    {
+     "PEER": "10.0.0.1",
+     "PREFIXES": "1240",
+     "STATE": "Established"
+    },
+    {
+     "PEER": "10.0.0.2",
+     "PREFIXES": "300",
+     "STATE": "Established"
+    }
+   ]
+  },
+  {
+   "name": "iosxe-bgp-summary",
+   "vendor": "iosxe",
+   "builtin": "iosxe_bgp_summary",
+   "input": "10.0.0.1 4 65001 100 100 5 0 0 01:00:00 Established 1240\n",
+   "expected": [
+    {
+     "PEER": "10.0.0.1",
+     "PREFIXES": "1240",
+     "STATE": "Established"
+    }
+   ]
+  },
+  {
+   "name": "junos-bgp-summary",
+   "vendor": "junos",
+   "builtin": "junos_bgp_summary",
+   "input": "10.0.0.1 65001 100 100 5 0 0 01:00:00 Established 1240\n",
+   "expected": [
+    {
+     "PEER": "10.0.0.1",
+     "PREFIXES": "1240",
+     "STATE": "Established"
+    }
+   ]
+  },
+  {
+   "name": "fortios-bgp-summary",
+   "vendor": "fortios",
+   "builtin": "fortios_bgp_summary",
+   "input": "10.0.0.1 4 65001 100 100 5 0 0 01:00:00 Established 1240\n",
+   "expected": [
+    {
+     "PEER": "10.0.0.1",
+     "PREFIXES": "1240",
+     "STATE": "Established"
+    }
+   ]
+  },
+  {
+   "name": "ospf-neighbors",
+   "vendor": "eos",
+   "builtin": "ospf_neighbors",
+   "input": "10.0.0.2 1 Full/DR 00:00:30 10.0.0.2 Ethernet1/1\n",
+   "expected": [
+    {
+     "INTERFACE": "Ethernet1/1",
+     "NEIGHBOR": "10.0.0.2",
+     "STATE": "Full/DR"
+    }
+   ]
+  },
+  {
+   "name": "junos-ospf-neighbors",
+   "vendor": "junos",
+   "builtin": "junos_ospf_neighbors",
+   "input": "10.0.0.2 ge-0/0/0 Full 10.0.0.1 128 30\n",
+   "expected": [
+    {
+     "INTERFACE": "ge-0/0/0",
+     "NEIGHBOR": "10.0.0.2",
+     "STATE": "Full"
+    }
+   ]
+  },
+  {
+   "name": "fortios-ospf-neighbors",
+   "vendor": "fortios",
+   "builtin": "fortios_ospf_neighbors",
+   "input": "10.0.0.2 1 Full/DR 00:00:30 10.0.0.2 port1\n",
+   "expected": [
+    {
+     "INTERFACE": "port1",
+     "NEIGHBOR": "10.0.0.2",
+     "STATE": "Full/DR"
+    }
+   ]
+  },
+  {
+   "name": "vlan-list",
+   "vendor": "eos",
+   "builtin": "vlan_list",
+   "input": "15 ULL active Gi1/0/1\n20 DATA active Gi1/0/2\n",
+   "expected": [
+    {
+     "NAME": "ULL",
+     "STATUS": "active",
+     "VLAN_ID": "15"
+    },
+    {
+     "NAME": "DATA",
+     "STATUS": "active",
+     "VLAN_ID": "20"
+    }
+   ]
+  },
+  {
+   "name": "interface-status",
+   "vendor": "iosxe",
+   "builtin": "interface_status",
+   "input": "GigabitEthernet0/0/0 core connected 1G full\n",
+   "expected": [
+    {
+     "INTERFACE": "GigabitEthernet0/0/0",
+     "STATUS": "connected"
+    }
+   ]
+  },
+  {
+   "name": "filldown-list",
+   "vendor": "generic",
+   "template": "Value Filldown SITE (\\S+)\nValue List MEMBER (\\S+)\nValue STATE (\\S+)\n\nStart\n  ^site ${SITE}\n  ^member ${MEMBER}\n  ^state ${STATE} -> Record\n",
+   "input": "site dc1\nmember a\nmember b\nstate up\nmember c\nstate down\n",
+   "expected": [
+    {
+     "MEMBER": [
+      "a",
+      "b"
+     ],
+     "SITE": "dc1",
+     "STATE": "up"
+    },
+    {
+     "MEMBER": [
+      "c"
+     ],
+     "SITE": "dc1",
+     "STATE": "down"
+    },
+    {
+     "MEMBER": [],
+     "SITE": "dc1",
+     "STATE": ""
+    }
+   ]
+  },
+  {
+   "name": "required-empty-list-normalization",
+   "vendor": "generic",
+   "template": "Value Required NAME (\\S+)\nValue List TAG (\\S+)\n\nStart\n  ^name ${NAME} -> Record\n  ^tag ${TAG}\n",
+   "input": "name r1\nname r2\ntag x\n",
+   "expected": [
+    {
+     "NAME": "r1",
+     "TAG": []
+    },
+    {
+     "NAME": "r2",
+     "TAG": []
+    }
+   ]
+  },
+  {
+   "name": "filldown-missing-scalar",
+   "vendor": "generic",
+   "template": "Value Filldown GROUP (\\S+)\nValue ITEM (\\S+)\n\nStart\n  ^group ${GROUP}\n  ^item ${ITEM} -> Record\n",
+   "input": "item a\ngroup g1\nitem b\n",
+   "expected": [
+    {
+     "GROUP": "",
+     "ITEM": "a"
+    },
+    {
+     "GROUP": "g1",
+     "ITEM": "b"
+    },
+    {
+     "GROUP": "g1",
+     "ITEM": ""
+    }
+   ]
+  },
+  {
+   "name": "empty-input",
+   "vendor": "eos",
+   "builtin": "vlan_list",
+   "input": "",
+   "expected": []
+  }
+ ]
+}

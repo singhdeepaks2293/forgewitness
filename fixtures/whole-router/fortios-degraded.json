@@ -1,0 +1,13 @@
+{
+ "vendor": "fortios",
+ "label": "degraded overrides over healthy fixture",
+ "outputs": {
+  "get router info bgp summary": "10.0.0.1 4 65001 100 100 5 0 0 01:00:00 Active 0\n",
+  "get router info6 bgp summary": "10.0.0.1 4 65001 100 100 5 0 0 01:00:00 Active 0\n",
+  "get router info ospf neighbor": "10.0.0.2 1 Init/DR 00:00:30 10.0.0.2 port1\n",
+  "get router info routing-table details 0.0.0.0/0": "% Network not in table\n",
+  "get vpn ipsec stats tunnel ipsec1": "encrypt packets: 0 decrypt packets: 0\n",
+  "get system gre-tunnel": "gre1 down\ninput packets: 0 output packets: 0\n",
+  "get system performance status": "CPU utilization: 97% Memory utilization: 40%\n"
+ }
+}

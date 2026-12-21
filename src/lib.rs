@@ -1,9 +1,12 @@
 //! ForgeWitness core: catalogue-only commands, pack model, Raw/TextFSM
-//! engine, verdict algebra, compare, redaction (M1), plus read-only SSH
-//! collection with pinned host keys (M2, src/collect.rs). M2 is proven
-//! against a fake ssh shim only; no real device contact is claimed.
+//! engine, verdict algebra, compare, redaction (M1), read-only SSH
+//! collection with pinned host keys (M2, src/collect.rs), plus M3
+//! whole-router seeded packs, Junos/FortiOS catalogue, YAML authoring
+//! and a TextFSM parity corpus. Proven against fixture/fake-ssh only;
+//! no real device contact is claimed.
 //! Plan: docs/plan-v2.2.md (11A/11B/11C normative).
 pub mod collect;
+pub mod seeded;
 pub mod textfsm;
 
 use regex::Regex;
@@ -13,10 +16,10 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
 pub const CONTRACT: &str = "forgecheck/1"; // name-independent wire id (E2)
-pub const CATALOGUE_VERSION: &str = "catalogue/1";
-pub const ENGINE_VERSION: &str = "forgewitness-engine/1 textfsm-subset/1";
-pub const VERSION: &str = "0.2.0";
-pub const TIER: &str = "fake-ssh"; // M2 proven vs fake ssh shim; no real device verified
+pub const CATALOGUE_VERSION: &str = "catalogue/2"; // M3: Junos/FortiOS + MP-BGP/IPsec/GRE/health
+pub const ENGINE_VERSION: &str = "forgewitness-engine/2 textfsm-subset/1";
+pub const VERSION: &str = "0.3.0";
+pub const TIER: &str = "fake-ssh"; // M3 proven vs fixture/fake ssh shim; no real device verified
 pub const FRESHNESS_TTL_SECS: i64 = 900; // inventory/intent N/A source (P1-c)
 pub const PRE_RUN_TTL_SECS: i64 = 3600;
 pub const RUN_TTL_SECS: i64 = 86400;
@@ -79,15 +82,31 @@ pub struct CatalogueEntry {
 fn p(name: &str, kind: &str, required: bool) -> Param {
     Param { name: name.into(), kind: kind.into(), required, values: vec![], min: None, max: None, pattern: None }
 }
+pub const VENDORS: &[&str] = &["eos", "iosxe", "junos", "fortios"];
+/// Catalogue session-setup (pagination) exception per vendor (A1).
+/// Applied by collection in the same SSH session, audited, never
+/// user-supplied. FortiOS has no per-session pagination toggle that is
+/// read-only (it is a config change), so it honestly has none.
+pub fn session_setup_for(vendor: &str) -> Option<&'static str> {
+    match vendor {
+        "eos" | "iosxe" => Some("terminal length 0"),
+        "junos" => Some("set cli screen-length 0"),
+        _ => None, // fortios: no read-only per-session pagination toggle
+    }
+}
 fn e(id: &str, vendor: &str, desc: &str, tpl: &str, params: Vec<Param>, secret: &str, parser: Option<&str>) -> CatalogueEntry {
     CatalogueEntry {
         id: id.into(), vendor: vendor.into(),
-        os: if vendor == "eos" { "EOS".into() } else { "IOS-XE".into() },
+        os: match vendor { "eos" => "EOS", "iosxe" => "IOS-XE", "junos" => "Junos", _ => "FortiOS" }.into(),
         description: desc.into(), template: tpl.into(), params,
         secret_class: secret.into(),
-        pagination_exception: Some(if vendor == "eos" { "terminal length 0".into() } else { "terminal length 0".into() }),
+        pagination_exception: session_setup_for(vendor).map(|s| s.into()),
         parser: parser.map(|s| s.into()),
     }
+}
+fn ps(name: &str, pattern: &str) -> Param {
+    Param { name: name.into(), kind: "string".into(), required: true,
+            values: vec![], min: None, max: None, pattern: Some(pattern.into()) }
 }
 pub fn catalogue() -> Vec<CatalogueEntry> {
     vec![
@@ -107,6 +126,85 @@ pub fn catalogue() -> Vec<CatalogueEntry> {
         e("iosxe.vlan", "iosxe", "VLAN brief", "show vlan brief", vec![], "none", Some("vlan_list")),
         e("iosxe.route.default", "iosxe", "Default route", "show ip route 0.0.0.0", vec![], "none", None),
         e("iosxe.running-config", "iosxe", "Running config (secret-bearing, denied)", "show running-config", vec![], "secret-deny", None),
+        // ---- M3 EOS expansion: MP-BGP/IPsec/GRE/health/management ----
+        e("eos.bgp.received", "eos", "BGP prefixes received from peer", "show ip bgp neighbors {peer} received-routes", vec![p("peer", "ip", true)], "none", None),
+        e("eos.bgp.sent", "eos", "BGP prefixes advertised to peer", "show ip bgp neighbors {peer} advertised-routes", vec![p("peer", "ip", true)], "none", None),
+        e("eos.mpbgp.summary", "eos", "MP-BGP VPNv4 peer summary", "show bgp vpn-ipv4 summary", vec![], "none", Some("eos_bgp_summary")),
+        e("eos.ospf.routes", "eos", "OSPF routes", "show ip ospf route", vec![], "none", None),
+        e("eos.ipsec.sa", "eos", "IPsec security associations", "show ipsec sa", vec![], "none", None),
+        e("eos.ipsec.counters", "eos", "IPsec SA encrypt/decrypt counters", "show ipsec sa detail", vec![], "none", None),
+        e("eos.gre.tunnel", "eos", "GRE tunnel interface + counters", "show interfaces {interface}", vec![p("interface", "interface", true)], "none", None),
+        e("eos.interface.counters", "eos", "Interface error counters", "show interfaces {interface} counters errors", vec![p("interface", "interface", true)], "none", None),
+        e("eos.interfaces.summary", "eos", "All interfaces status", "show interfaces status", vec![], "none", Some("interface_status")),
+        e("eos.health.cpu", "eos", "CPU health", "show processes top once", vec![], "none", None),
+        e("eos.health.memory", "eos", "Memory health", "show version detail", vec![], "none", None),
+        e("eos.mgmt.ntp", "eos", "NTP status", "show ntp status", vec![], "none", None),
+        e("eos.mgmt.snmp", "eos", "SNMP status", "show snmp", vec![], "none", None),
+        e("eos.mgmt.syslog", "eos", "Syslog/logging status", "show logging", vec![], "none", None),
+        e("eos.mgmt.ssh", "eos", "SSH management status", "show management ssh", vec![], "none", None),
+        // ---- M3 IOS-XE expansion ----
+        e("iosxe.interface.status", "iosxe", "Interface status", "show interfaces {interface}", vec![p("interface", "interface", true)], "none", Some("interface_status")),
+        e("iosxe.bgp.received", "iosxe", "BGP prefixes received from peer", "show ip bgp neighbors {peer} received-routes", vec![p("peer", "ip", true)], "none", None),
+        e("iosxe.bgp.sent", "iosxe", "BGP prefixes advertised to peer", "show ip bgp neighbors {peer} advertised-routes", vec![p("peer", "ip", true)], "none", None),
+        e("iosxe.mpbgp.summary", "iosxe", "MP-BGP VPNv4 peer summary", "show ip bgp vpnv4 all summary", vec![], "none", Some("iosxe_bgp_summary")),
+        e("iosxe.ospf.routes", "iosxe", "OSPF routes in RIB", "show ip route ospf", vec![], "none", None),
+        e("iosxe.ipsec.sa", "iosxe", "IPsec security associations", "show crypto ipsec sa", vec![], "none", None),
+        e("iosxe.ipsec.counters", "iosxe", "IPsec SA encrypt/decrypt counters", "show crypto ipsec sa detail", vec![], "none", None),
+        e("iosxe.gre.tunnel", "iosxe", "GRE tunnel interface + counters", "show interfaces {interface}", vec![p("interface", "interface", true)], "none", None),
+        e("iosxe.interface.counters", "iosxe", "Interface error counters", "show interfaces {interface} counters errors", vec![p("interface", "interface", true)], "none", None),
+        e("iosxe.interfaces.summary", "iosxe", "All interfaces status", "show interfaces status", vec![], "none", Some("interface_status")),
+        e("iosxe.health.cpu", "iosxe", "CPU health", "show processes cpu sorted", vec![], "none", None),
+        e("iosxe.health.memory", "iosxe", "Memory health", "show processes memory sorted", vec![], "none", None),
+        e("iosxe.mgmt.ntp", "iosxe", "NTP status", "show ntp status", vec![], "none", None),
+        e("iosxe.mgmt.snmp", "iosxe", "SNMP status", "show snmp", vec![], "none", None),
+        e("iosxe.mgmt.syslog", "iosxe", "Syslog/logging status", "show logging", vec![], "none", None),
+        e("iosxe.mgmt.ssh", "iosxe", "SSH management status", "show ip ssh", vec![], "none", None),
+        // ---- M3 Junos (show only) ----
+        e("junos.version", "junos", "Junos version", "show version", vec![], "none", None),
+        e("junos.bgp.summary", "junos", "BGP peer summary", "show bgp summary", vec![], "none", Some("junos_bgp_summary")),
+        e("junos.bgp.neighbor", "junos", "BGP neighbor detail", "show bgp neighbor {peer}", vec![p("peer", "ip", true)], "none", None),
+        e("junos.bgp.received", "junos", "BGP prefixes received from peer", "show route receive-protocol bgp {peer}", vec![p("peer", "ip", true)], "none", None),
+        e("junos.bgp.sent", "junos", "BGP prefixes advertised to peer", "show route advertising-protocol bgp {peer}", vec![p("peer", "ip", true)], "none", None),
+        e("junos.mpbgp.summary", "junos", "MP-BGP address-family route tables", "show route summary", vec![], "none", None),
+        e("junos.ospf.neighbors", "junos", "OSPF neighbours", "show ospf neighbor", vec![], "none", Some("junos_ospf_neighbors")),
+        e("junos.ospf.routes", "junos", "OSPF routes", "show route protocol ospf", vec![], "none", None),
+        e("junos.route.default", "junos", "Default route", "show route 0.0.0.0/0", vec![], "none", None),
+        e("junos.ipsec.sa", "junos", "IPsec security associations", "show security ipsec security-associations", vec![], "none", None),
+        e("junos.ipsec.counters", "junos", "IPsec encrypt/decrypt counters", "show security ipsec statistics", vec![], "none", None),
+        e("junos.gre.tunnel", "junos", "GRE tunnel interface + counters", "show interfaces {interface}", vec![p("interface", "interface", true)], "none", None),
+        e("junos.interface.status", "junos", "Interface status (terse)", "show interfaces {interface} terse", vec![p("interface", "interface", true)], "none", None),
+        e("junos.interface.counters", "junos", "Interface error counters", "show interfaces {interface} extensive", vec![p("interface", "interface", true)], "none", None),
+        e("junos.interfaces.summary", "junos", "All interfaces (terse)", "show interfaces terse", vec![], "none", None),
+        e("junos.health.cpu", "junos", "Routing-engine CPU health", "show chassis routing-engine", vec![], "none", None),
+        e("junos.health.memory", "junos", "Memory health", "show system memory", vec![], "none", None),
+        e("junos.mgmt.ntp", "junos", "NTP status", "show ntp status", vec![], "none", None),
+        e("junos.mgmt.snmp", "junos", "SNMP statistics", "show snmp statistics", vec![], "none", None),
+        e("junos.mgmt.syslog", "junos", "Syslog messages (possible secrets, redacted)", "show log messages", vec![], "possible", None),
+        e("junos.mgmt.ssh", "junos", "SSH management connections", "show system connections", vec![], "none", None),
+        e("junos.configuration", "junos", "Full configuration (secret-bearing, denied)", "show configuration", vec![], "secret-deny", None),
+        // ---- M3 FortiOS (get/show only) ----
+        e("fortios.version", "fortios", "FortiOS system status/version", "get system status", vec![], "none", None),
+        e("fortios.bgp.summary", "fortios", "BGP peer summary", "get router info bgp summary", vec![], "none", Some("fortios_bgp_summary")),
+        e("fortios.bgp.neighbor", "fortios", "BGP neighbor detail", "get router info bgp neighbors {peer}", vec![p("peer", "ip", true)], "none", None),
+        e("fortios.bgp.received", "fortios", "BGP prefixes received from peer", "get router info bgp neighbors {peer} received-routes", vec![p("peer", "ip", true)], "none", None),
+        e("fortios.bgp.sent", "fortios", "BGP prefixes advertised to peer", "get router info bgp neighbors {peer} advertised-routes", vec![p("peer", "ip", true)], "none", None),
+        e("fortios.mpbgp.summary", "fortios", "MP-BGP IPv6 peer summary", "get router info6 bgp summary", vec![], "none", Some("fortios_bgp_summary")),
+        e("fortios.ospf.neighbors", "fortios", "OSPF neighbours", "get router info ospf neighbor", vec![], "none", Some("fortios_ospf_neighbors")),
+        e("fortios.ospf.routes", "fortios", "OSPF routes", "get router info routing-table ospf", vec![], "none", None),
+        e("fortios.route.default", "fortios", "Default route", "get router info routing-table details 0.0.0.0/0", vec![], "none", None),
+        e("fortios.ipsec.sa", "fortios", "IPsec tunnel summary", "get vpn ipsec tunnel summary", vec![], "none", None),
+        e("fortios.ipsec.counters", "fortios", "IPsec encrypt/decrypt counters", "get vpn ipsec stats tunnel {tunnel}", vec![ps("tunnel", "[A-Za-z0-9_-]{1,32}")], "none", None),
+        e("fortios.gre.tunnel", "fortios", "GRE tunnels + counters", "get system gre-tunnel", vec![], "none", None),
+        e("fortios.interface.status", "fortios", "Interface status", "get system interface {interface}", vec![p("interface", "interface", true)], "none", None),
+        e("fortios.interface.counters", "fortios", "Interface counters", "get system interface {interface}", vec![p("interface", "interface", true)], "none", None),
+        e("fortios.interfaces.summary", "fortios", "All interfaces", "get system interface", vec![], "none", None),
+        e("fortios.health.cpu", "fortios", "CPU health", "get system performance status", vec![], "none", None),
+        e("fortios.health.memory", "fortios", "Memory health", "get system performance status", vec![], "none", None),
+        e("fortios.mgmt.ntp", "fortios", "NTP status", "get system ntp status", vec![], "none", None),
+        e("fortios.mgmt.snmp", "fortios", "SNMP sysinfo", "get system snmp sysinfo", vec![], "none", None),
+        e("fortios.mgmt.syslog", "fortios", "Syslog settings", "get log syslogd setting", vec![], "none", None),
+        e("fortios.mgmt.ssh", "fortios", "SSH management (admin-ssh-port)", "get system global", vec![], "none", None),
+        e("fortios.full-configuration", "fortios", "Full configuration (secret-bearing, denied)", "show full-configuration", vec![], "secret-deny", None),
     ]
 }
 pub fn catalogue_entry(id: &str) -> Option<CatalogueEntry> {
@@ -203,8 +301,9 @@ pub fn expand_command(entry: &CatalogueEntry, params: &Map<String, Value>) -> Re
     if cmd.contains('{') || cmd.contains('}') {
         return Err("unexpanded placeholder".into());
     }
-    // Post-interpolation: show-only, no chaining/pipes/escapes.
-    if !cmd.starts_with("show ") || cmd.chars().any(|c| DANGEROUS.contains(&c) || c.is_control()) {
+    // Post-interpolation: show/display/get-only (plan 7), no chaining.
+    let read_only = ["show ", "display ", "get "].iter().any(|pfx| cmd.starts_with(pfx));
+    if !read_only || cmd.chars().any(|c| DANGEROUS.contains(&c) || c.is_control()) {
         return Err(format!("expanded command rejected: {cmd}"));
     }
     for tok in cmd.split_whitespace() {
@@ -269,8 +368,8 @@ pub fn validate_pack(pack: &Value) -> Result<Value, String> {
         return Err("pack.name invalid".into());
     }
     let vendor = obj.get("vendor").and_then(|v| v.as_str()).unwrap_or("eos");
-    if !matches!(vendor, "eos" | "iosxe") {
-        return Err("pack.vendor must be eos|iosxe".into());
+    if !VENDORS.contains(&vendor) {
+        return Err("pack.vendor must be eos|iosxe|junos|fortios".into());
     }
     // typed intent schema
     let mut intent_schema = Map::new();
@@ -303,6 +402,20 @@ pub fn validate_pack(pack: &Value) -> Result<Value, String> {
         }
         let cmd_id = co.get("catalogue_id").and_then(|v| v.as_str()).ok_or("check.catalogue_id required (catalogue only)")?;
         let entry = catalogue_entry(cmd_id).ok_or(format!("unknown catalogue_id {cmd_id}"))?;
+        if entry.vendor != vendor {
+            return Err(format!("check {cname} catalogue vendor {} != pack vendor {vendor}", entry.vendor));
+        }
+        if let Some(svc) = co.get("service") {
+            let svc = svc.as_str().ok_or("check.service must be string")?;
+            if !seeded::SERVICES.contains(&svc) {
+                return Err(format!("check {cname} unknown service {svc}"));
+            }
+        }
+        if let Some(g) = co.get("group") {
+            if g.as_str().map(|x| x.is_empty() || x.len() > 40).unwrap_or(true) {
+                return Err(format!("check {cname} bad group"));
+            }
+        }
         if entry.secret_class == "secret-deny" {
             return Err(format!("check {cname} uses secret-deny command {cmd_id}"));
         }
@@ -700,11 +813,35 @@ pub fn compare_overall(rows: &[Value]) -> String {
     overall_verdict(&results)
 }
 
+// ---------------- YAML pack authoring (M3, plan 4 YAML/API parity) -------
+pub const MAX_YAML_BYTES: usize = 262_144;
+/// Parse a YAML pack document into the same JSON pack model. Uses
+/// yaml_serde (serde_yaml maintained fork, present in the local
+/// registry); the result still goes through validate_pack, so YAML
+/// cannot smuggle free-form commands or secret-deny catalogue ids.
+pub fn pack_from_yaml(text: &str) -> Result<Value, String> {
+    if text.len() > MAX_YAML_BYTES {
+        return Err("yaml pack too large".into());
+    }
+    let v: Value = yaml_serde::from_str(text)
+        .map_err(|e| format!("yaml parse: {e}"))?;
+    if !v.is_object() {
+        return Err("yaml pack must be a mapping".into());
+    }
+    Ok(v)
+}
+pub fn pack_to_yaml(pack: &Value) -> Result<String, String> {
+    yaml_serde::to_string(pack).map_err(|e| format!("yaml emit: {e}"))
+}
+
 pub fn openapi() -> Value {
     let paths = [
         ("get", "/api/health"), ("post", "/api/login"), ("get", "/api/catalogue"),
         ("get", "/api/packs"), ("post", "/api/packs"), ("get", "/api/packs/{id}"),
         ("post", "/api/packs/validate"), ("post", "/api/packs/test-sample"),
+        ("get", "/api/packs/seeded"), ("post", "/api/packs/seeded/{vendor}"),
+        ("post", "/api/packs/import-yaml"), ("post", "/api/packs/validate-yaml"),
+        ("get", "/api/packs/{id}/export-yaml"),
         ("post", "/api/check-runs"), ("get", "/api/check-runs"), ("get", "/api/check-runs/{id}"),
         ("get", "/api/check-runs/{id}/compare"), ("get", "/api/check-runs/{id}/evidence"),
         ("post", "/api/check-runs/{id}/cancel"), ("post", "/api/check-runs/{id}/gate"),
@@ -729,6 +866,6 @@ pub fn openapi() -> Value {
     }
     json!({"openapi": "3.0.0",
         "info": {"title": "ForgeWitness", "version": VERSION,
-                 "description": "contract forgecheck/1 (name-independent), tier=fake-ssh, M2 catalogue-only SSH collection proven vs fake shim, no real device verified"},
+                 "description": "contract forgecheck/1 (name-independent), tier=fake-ssh, M3 whole-router seeded packs + EOS/IOS-XE/Junos/FortiOS catalogue + YAML authoring, fixture/fake-ssh proven, no real device verified"},
         "paths": Value::Object(p)})
 }

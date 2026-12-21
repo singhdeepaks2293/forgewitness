@@ -1,6 +1,6 @@
 <!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>ForgeWitness M2 — fake-ssh proven</title>
+<title>ForgeWitness M3 — fixture/fake-ssh proven</title>
 <style>body{font-family:system-ui,sans-serif;margin:0;background:#0f172a;color:#e2e8f0}
 header{padding:14px 20px;background:#1e293b;display:flex;gap:16px;align-items:center}
 .badge{background:#b45309;color:#fff;padding:2px 10px;border-radius:10px;font-size:12px}
@@ -10,7 +10,7 @@ input,textarea,select{background:#0f172a;color:#e2e8f0;border:1px solid #475569;
 pre{white-space:pre-wrap;background:#020617;padding:10px;border-radius:8px;overflow:auto}
 table{border-collapse:collapse}td,th{border:1px solid #475569;padding:5px 9px}
 .pass{color:#4ade80}.fail{color:#f87171}.unknown{color:#fbbf24}</style></head><body>
-<header><h2 style="margin:0">ForgeWitness</h2><span class="badge">M2 FAKE-SSH FIXTURE — catalogue-only SSH, no real device verified</span>
+<header><h2 style="margin:0">ForgeWitness</h2><span class="badge">M3 FIXTURE/FAKE-SSH — whole-router packs, catalogue-only, no real device verified</span>
 <span>contract forgecheck/1 · catalogue-only commands</span></header>
 <main>
 <section><h3>Login</h3><input id="token" type="password" placeholder="Bearer token">
@@ -20,6 +20,31 @@ table{border-collapse:collapse}td,th{border:1px solid #475569;padding:5px 9px}
 <section><h3>Check packs</h3><button onclick="loadPacks()">Load packs</button><pre id="packs"></pre>
 <textarea id="pack" rows="12" placeholder='Pack JSON: checks reference catalogue_id only'></textarea>
 <button onclick="publish()">Validate + publish pack</button></section>
+<section><h3>Seeded whole-router packs (auto-include only configured services)</h3>
+<button onclick="loadSeeded()">List seeded packs</button>
+<select id="seedVendor"><option value="eos">eos</option><option value="iosxe">iosxe</option><option value="junos">junos</option><option value="fortios">fortios</option></select>
+<button onclick="seedPack()">Seed whole-router pack</button>
+<p>At run time pass <code>configured_services</code> (interfaces, bgp, mpbgp, ospf, routing, ipsec, gre, health, management); unconfigured services are NOT APPLICABLE, never PASS.</p>
+<pre id="seededOut"></pre></section>
+<section><h3>Pack form editor (catalogue picker + expectation builder — no free-form command)</h3>
+<input id="feName" placeholder="check name e.g. bgp-established">
+<select id="feCatalogue"></select>
+<select id="feStage"><option>both</option><option>pre</option><option>post</option><option>health</option></select>
+<select id="feParse"><option>raw</option><option>textfsm</option></select>
+<select id="feOp"><option>contains</option><option>not_contains</option><option>regex</option><option>row_exists</option><option>field_eq</option><option>field_contains</option><option>field_gte</option><option>row_count_gte</option></select>
+<input id="feField" placeholder="TextFSM field (if any) e.g. STATE">
+<input id="feValue" placeholder="expected value">
+<select id="feService"><option value="">service (optional)</option><option>interfaces</option><option>bgp</option><option>mpbgp</option><option>ospf</option><option>routing</option><option>ipsec</option><option>gre</option><option>health</option><option>management</option></select>
+<select id="feOnFail"><option>block</option><option>warn</option></select>
+<button onclick="addCheck()">Add check to pack JSON below</button>
+<p>JSON view stays authoritative; the picker only inserts catalogue_id checks.</p></section>
+<section><h3>YAML pack import / export</h3>
+<textarea id="yamlPack" rows="10" placeholder="name: my-pack&#10;vendor: eos&#10;checks: [...]"></textarea>
+<button onclick="validateYaml()">Validate YAML</button>
+<button onclick="importYaml()">Import YAML pack</button>
+<input id="exportPackId" placeholder="pack id to export as YAML">
+<button onclick="exportYaml()">Export pack YAML</button>
+<pre id="yamlOut"></pre></section>
 <section><h3>Test against sample</h3>
 <textarea id="sample" rows="6" placeholder='{"pack":{...},"intent":{},"samples":{"check-name":"show output"}}'></textarea>
 <button onclick="testSample()">Run sample test</button><pre id="sampleOut"></pre></section>
@@ -29,7 +54,7 @@ table{border-collapse:collapse}td,th{border:1px solid #475569;padding:5px 9px}
 <input id="devName" placeholder="name e.g. leaf1">
 <input id="devHost" placeholder="host (hostname or IP)">
 <input id="devPort" placeholder="port (22)" value="22">
-<select id="devVendor"><option value="eos">eos</option><option value="iosxe">iosxe</option></select>
+<select id="devVendor"><option value="eos">eos</option><option value="iosxe">iosxe</option><option value="junos">junos</option><option value="fortios">fortios</option></select>
 <input id="devCred" placeholder="credential_ref: env:NAME | file:/abs/path | vault:path (never a secret value)">
 <button onclick="createDevice()">Create device</button>
 <input id="devId" placeholder="device id (for probe / enroll / delete)">
@@ -95,4 +120,22 @@ async function compareSnaps(){const [s,v]=await api('POST','/api/snapshots/compa
  '<table><tr><th>Check</th><th>Pre</th><th>Expected</th><th>Post</th><th>Transition</th></tr>'+
  (v.rows||[]).map(r=>`<tr><td>${esc(r.check)}</td><td class="${cls(r.pre&&r.pre.verdict)}">${esc(r.pre?r.pre.verdict+' '+JSON.stringify(r.pre.actual):'—')}</td><td>${esc(JSON.stringify(r.expected))}</td><td class="${cls(r.post&&r.post.verdict)}">${esc(r.post?r.post.verdict+' '+JSON.stringify(r.post.actual):'—')}</td><td class="${cls(r.transition)}">${esc(r.transition)}</td></tr>`).join('')+'</table>'}
 async function loadBreakers(){const [s,v]=await api('GET','/api/credentials/state');breakers.textContent=JSON.stringify(v,null,2)}
+
+async function loadSeeded(){const [s,v]=await api('GET','/api/packs/seeded');seededOut.textContent=JSON.stringify(v,null,2)}
+async function seedPack(){const [s,v]=await api('POST','/api/packs/seeded/'+seedVendor.value,{});seededOut.textContent=JSON.stringify(v,null,2);loadPacks()}
+async function validateYaml(){const [s,v]=await api('POST','/api/packs/validate-yaml',{yaml:yamlPack.value});yamlOut.textContent=JSON.stringify(v,null,2)}
+async function importYaml(){const [s,v]=await api('POST','/api/packs/import-yaml',{yaml:yamlPack.value});yamlOut.textContent=JSON.stringify(v,null,2);loadPacks()}
+async function exportYaml(){const r=await fetch('/api/packs/'+exportPackId.value+'/export-yaml',{headers:{'Authorization':'Bearer '+tok}});
+ const t=await r.text();yamlPack.value=t;yamlOut.textContent='export status '+r.status}
+async function loadPicker(){const [s,v]=await api('GET','/api/catalogue');
+ feCatalogue.innerHTML=(v.entries||[]).filter(e=>e.secret_class!='secret-deny')
+  .map(e=>`<option value="${esc(e.id)}">${esc(e.id)} — ${esc(e.description)}</option>`).join('')}
+function addCheck(){let p;try{p=JSON.parse(document.getElementById('pack').value)}catch(e){p={name:'my-pack',vendor:feCatalogue.value.split('.')[0],intent_schema:{},checks:[]}}
+ const exp={op:feOp.value,value:isNaN(+feValue.value)||feValue.value==''?feValue.value:+feValue.value};
+ if(feField.value)exp.field=feField.value;
+ const c={name:feName.value,stage:feStage.value,catalogue_id:feCatalogue.value,parse:feParse.value,expect:exp,on_fail:feOnFail.value,volatility:'state'};
+ if(feService.value)c.service=feService.value;
+ p.checks=p.checks||[];p.checks.push(c);
+ document.getElementById('pack').value=JSON.stringify(p,null,2)}
+loadPicker();
 </script></body></html>

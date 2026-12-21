@@ -47,7 +47,7 @@ fn device_validation_rejects_injection_and_raw_secrets() {
         json!({"name":"x","host":"a b;reload","vendor":"eos","credential_ref":"env:A"}),
         json!({"name":"x","host":"user@host","vendor":"eos","credential_ref":"env:A"}),
         json!({"name":"x","host":"h","port":70000,"vendor":"eos","credential_ref":"env:A"}),
-        json!({"name":"x","host":"h","vendor":"junos","credential_ref":"env:A"}),
+        json!({"name":"x","host":"h","vendor":"nxos","credential_ref":"env:A"}),
         json!({"name":"x","host":"h","vendor":"eos","credential_ref":"hunter2"}),
         json!({"name":"x","host":"h","vendor":"eos","credential_ref":"env:lower"}),
         json!({"name":"x","host":"h","vendor":"eos","credential_ref":"vault:../etc/passwd"}),

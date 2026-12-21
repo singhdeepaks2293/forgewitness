@@ -1,4 +1,4 @@
-//! ForgeWitness M2 read-only SSH collection.
+//! ForgeWitness read-only SSH collection (M2, extended M3).
 //!
 //! Transport choice: the system OpenSSH client (`ssh` + `ssh-keyscan`),
 //! not russh/ssh2. russh 0.54/0.66 crates exist in the local registry,
@@ -85,7 +85,7 @@ pub struct Device {
     pub name: String,
     pub host: String,
     pub port: u16,
-    pub vendor: String, // eos|iosxe
+    pub vendor: String, // eos|iosxe|junos|fortios
     pub credential_ref: String, // env:NAME | file:/path | vault:path (never a value)
     pub host_key_fingerprint: Option<String>,
     pub host_key_status: String, // not_enrolled|enrolled
@@ -151,7 +151,7 @@ pub fn validate_device_input(v: &Value) -> Result<(String, String, u16, String, 
     let port = obj.get("port").and_then(|x| x.as_u64()).unwrap_or(22);
     if port == 0 || port > 65535 { return Err("device.port 1..65535".into()); }
     let vendor = obj.get("vendor").and_then(|x| x.as_str()).ok_or("device.vendor required")?;
-    if !matches!(vendor, "eos" | "iosxe") { return Err("device.vendor must be eos|iosxe".into()); }
+    if !crate::VENDORS.contains(&vendor) { return Err("device.vendor must be eos|iosxe|junos|fortios".into()); }
     let cred = obj.get("credential_ref").and_then(|x| x.as_str()).ok_or("device.credential_ref required")?;
     parse_credential_ref(cred)?;
     Ok((name.into(), host.into(), port as u16, vendor.into(), cred.into()))
@@ -407,10 +407,28 @@ impl TempDir {
 impl Drop for TempDir {
     fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
 }
+/// Remote command string: catalogue session-setup (pagination
+/// exception, A1) precedes the catalogue command in the SAME SSH
+/// session/exec, newline-separated. Both parts come only from the
+/// catalogue — never from API/GUI/user input. Real-device exec-channel
+/// behaviour for multi-line commands is vendor-dependent and remains
+/// lab-verification owed; proven here vs the fake ssh shim.
+pub fn remote_command(session_setup: Option<&str>, command: &str) -> String {
+    match session_setup {
+        Some(setup) if !setup.is_empty() => format!("{setup}\n{command}"),
+        _ => command.to_string(),
+    }
+}
 /// Collect one catalogue command over SSH with pinned host key.
 /// Refuses before auth on missing pin / mismatch. Output is scrubbed of
 /// the credential value; pattern redaction happens in the engine (A2).
 pub fn collect_command(cfg: &SshConfig, cred: &Credential, pinned: Option<&str>,
+                       command: &str, cancel: &dyn Fn() -> bool)
+    -> Result<String, CollectError> {
+    collect_command_with_setup(cfg, cred, pinned, None, command, cancel)
+}
+pub fn collect_command_with_setup(cfg: &SshConfig, cred: &Credential,
+                       pinned: Option<&str>, session_setup: Option<&str>,
                        command: &str, cancel: &dyn Fn() -> bool)
     -> Result<String, CollectError> {
     let pinned = pinned.ok_or(CollectError::HostKeyNotEnrolled)?;
@@ -424,7 +442,8 @@ pub fn collect_command(cfg: &SshConfig, cred: &Credential, pinned: Option<&str>,
     std::fs::write(&kh_path, format!("{kh_line}\n"))
         .map_err(|e| CollectError::Transport(e.to_string()))?;
     let mut cmd = Command::new(&cfg.ssh_bin);
-    cmd.args(ssh_args(cfg, cred, &kh_path.to_string_lossy(), command));
+    cmd.args(ssh_args(cfg, cred, &kh_path.to_string_lossy(),
+                      &remote_command(session_setup, command)));
     if cred.identity_file.is_none() {
         // Password reaches ssh only via child env + askpass helper that
         // contains no secret. Never argv, never disk.

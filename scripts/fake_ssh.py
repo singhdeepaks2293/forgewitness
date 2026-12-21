@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fake `ssh` shim for ForgeWitness M2 tests. NOT a real SSH client.
+"""Fake `ssh` shim for ForgeWitness tests (M2/M3). NOT a real SSH client.
 
 Behaviour is driven by a scenario JSON file whose path is in env
 FORGEWITNESS_FAKE_SSH_SCENARIO (re-read on every invocation so tests can
@@ -36,6 +36,14 @@ def main():
         print("Permission denied, please try again.", file=sys.stderr)
         return 255
     command = sys.argv[-1] if len(sys.argv) > 1 else ""
+    # M3 catalogue session-setup (pagination) arrives newline-prefixed
+    # in the same exec string; strip known setup lines, look up the
+    # catalogue command. The full argv is in the log for audit tests.
+    setups = {"terminal length 0", "set cli screen-length 0"}
+    lines = [l for l in command.splitlines() if l.strip()]
+    while lines and lines[0].strip() in setups:
+        lines = lines[1:]
+    command = "\n".join(lines)
     outputs = scenario.get("outputs", {})
     if command in outputs:
         sys.stdout.write(outputs[command])

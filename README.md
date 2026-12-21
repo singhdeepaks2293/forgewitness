@@ -29,23 +29,25 @@ authority**: it never pushes config, never auto-rollbacks, never
 auto-raises tickets. RunForge executes changes, ForgeCTM owns
 approval, ForgeSoT owns intent, ForgeProbe owns monitoring.
 
-## Status: M2, fake-SSH proven (no real device yet)
+## Status: M3, fixture/fake-SSH proven (no real device yet)
 
 | Milestone | Scope | Status |
 |---|---|---|
 | M1 | Engine, command catalogue, packs, Raw/TextFSM, sample test, verdict algebra, evidence, `forgecheck/1` contract, GUI + API | **Built, public** (0.1.0) |
 | M2 | Read-only SSH collection, device registry, pinned host keys, snapshots, compare | **Built** (0.2.0, fake-SSH labelled) |
-| M3 | Whole-router packs (BGP/MP-BGP/OSPF/IPsec/GRE), vendor coverage, lab packet capture | Gated |
+| M3 | Whole-router seeded packs (BGP/MP-BGP/OSPF/IPsec/GRE/health/management), Junos+FortiOS catalogue, YAML authoring, TextFSM parity corpus | **Built** (0.3.0, fixture/fake-SSH labelled); lab packet capture still owed |
 | M4 | ForgeCTM adapter: pack pinned into approval, pre/post gates | Gated |
 | M5 | Scheduled deep checks, ForgeProbe external tests, upgrade soak | Gated |
 
-**Honesty label: M2 is proven against a fake `ssh` shim only.**
-Collection runs catalogue commands over SSH with pinned host keys,
-but every test so far used scripted fake EOS/IOS-XE outputs — no real
-device has been contacted. Packet capture was attempted in the build
-environment and denied (CAP_NET_RAW dropped); see
-[CAPTURE-LOG.md](CAPTURE-LOG.md). Real-device claims need M3 lab
-packet capture. Design: [docs/plan-v2.2.md](docs/plan-v2.2.md), agreed 3/3
+**Honesty label: M3 is proven against fixture outputs and a fake
+`ssh` shim only.** Collection runs catalogue commands over SSH with
+pinned host keys, but every test so far used scripted fake
+EOS/IOS-XE/Junos/FortiOS outputs (`fixtures/whole-router/`, not
+claimed byte-exact vendor output) — no real device has been
+contacted. Packet capture was attempted in the build environment
+and denied (CAP_NET_RAW dropped); see
+[CAPTURE-LOG.md](CAPTURE-LOG.md). Real-device claims need lab
+packet capture, which remains owed. Design: [docs/plan-v2.2.md](docs/plan-v2.2.md), agreed 3/3
 (Muse + Qwen4-Max + ChatGPT). Wire contract `forgecheck/1` is
 name-independent by design. (Name history: ForgeCheck and
 ForgeAttest both turned out to be taken; renamed ForgeWitness
@@ -71,12 +73,34 @@ A service that is not configured is **NOT APPLICABLE** — never
 counted as PASS. A service present in pre but gone in post is
 FAIL/UNKNOWN, never silently N/A.
 
-## What M1+M2 have
+## What M1+M2+M3 have
 
-- **Command catalogue**: 16 seeded EOS + IOS-XE show commands
-  (BGP, OSPF, interface, VLAN, version, default route).
-  Secret-bearing running-config commands are catalogued but denied.
-  There is no free-form command field anywhere in API or GUI.
+- **Command catalogue**: 91 catalogue-only commands across EOS,
+  IOS-XE, Junos (`show …`) and FortiOS (`get …`/`show …`): BGP peers
+  + prefixes received/sent, MP-BGP address families, OSPF
+  neighbours/routes, default route, IPsec SA + encrypt/decrypt
+  counters, GRE tunnel + counters, interfaces up/up + errors,
+  health CPU/memory, management NTP/SNMP/syslog/SSH, VLAN, version.
+  One secret-bearing config command per vendor is catalogued but
+  denied. Typed parameters only; there is no free-form command
+  field anywhere in API or GUI.
+- **Seeded whole-router packs (M3)**: one built-in pack per vendor
+  (22 checks, groups interfaces/BGP/MP-BGP/OSPF/routing/IPsec/GRE/
+  health/management), listed at `GET /api/packs/seeded`, seeded
+  idempotently via `POST /api/packs/seeded/{vendor}` or the GUI.
+  Each check carries a `service`; a run's `configured_services`
+  selector auto-includes only configured services — the rest are
+  NOT APPLICABLE with reason/source/timestamp, never PASS, and a
+  stale selector source is UNKNOWN. Applicable in pre but
+  N/A in post compares as FAIL (service vanished).
+- **YAML authoring (M3)**: `POST /api/packs/import-yaml` /
+  `validate-yaml` (`{"yaml": "…"}`) and
+  `GET /api/packs/{id}/export-yaml`, plus GUI import/export and a
+  form editor (catalogue picker + expectation builder, JSON view
+  kept). YAML uses `yaml_serde` (the maintained serde_yaml fork,
+  from the local registry) into the same pack model, so YAML goes
+  through identical validation — free-form commands and
+  secret-deny catalogue ids are rejected exactly as in JSON.
 - **Injection safety**: typed parameters (IP/int/interface/enum/
   string), validation after intent values are filled in; `;`, `|`,
   newline, shell escapes and config words are rejected, including
@@ -129,8 +153,14 @@ FAIL/UNKNOWN, never silently N/A.
   runtime into this synchronous binary; OpenSSH is the audited,
   replaceable choice. Test override: `FORGEWITNESS_SSH_BIN` /
   `FORGEWITNESS_SSH_KEYSCAN_BIN` (fake shims in `scripts/`).
-  Catalogue pagination exception (`terminal length 0`) is not yet
-  applied — M3 lab item.
+  Catalogue pagination exception is applied in collection (M3):
+  the per-vendor session-setup (`terminal length 0` EOS/IOS-XE,
+  `set cli screen-length 0` Junos; FortiOS has no read-only
+  per-session toggle, honestly none) precedes the catalogue
+  command in the same SSH session and is audited
+  (`session_setup=…`). It comes only from the catalogue, never
+  from user input. Multi-line exec behaviour on real devices is
+  vendor-dependent and lab verification is still owed.
 - **Credentials by reference (M2)**: `env:NAME`, `file:/abs/path`, or
   `vault:path` (resolved under `FORGEWITNESS_VAULT_DIR` when mounted,
   otherwise explicitly unresolved). Material is JSON
@@ -157,13 +187,24 @@ FAIL/UNKNOWN, never silently N/A.
 
 ## TextFSM honesty
 
-The textfsm-rust crate was not in the local registry, so M1 ships
+The textfsm-rust crate was not in the local registry, so this ships
 a constrained own subset (Value Filldown/List/Required, Start
-rules, Record). Unsupported template features are rejected at
-publish, never discovered at runtime. Parity is proven only
-against M1 fixture tables — **not** yet against the Python
-reference / ntc-templates corpus. That parity gate (plan A7)
-must pass before any real-device claim.
+rules, Record/Next/NoRecord, Python-reference EOF pending-record
+semantics). Unsupported template features are rejected at publish,
+never discovered at runtime; input-size, template-size, row-count
+and parse-time limits are enforced and tested.
+
+M3 adds a parity fixture corpus (`fixtures/parity/cases.json`:
+13 vendor sample outputs × templates → expected tables, with
+explicit `[]` vs `[""]` normalization) enforced by `cargo test`,
+plus `scripts/parity_diff.py`, a differential runner against the
+Python `textfsm` reference. Python textfsm is an optional test
+dependency — not bundled, never auto-installed; when it is not
+importable the script reports the differential OWED (exit 2)
+instead of passing silently. In the M3 build environment the
+differential ran 13/13 against Python textfsm 2.1.2. Parity is
+**not** proven against the ntc-templates corpus or real vendor
+output; that gate (plan A7) must pass before any real-device claim.
 
 ## Run it (step by step)
 
@@ -214,9 +255,11 @@ M2 collection, step by step (GUI Devices section does the same):
 ## Test
 
 ```bash
-cargo test                      # 19/19 (M1 9 + M2 10)
+cargo test                      # 27/27 (M1 9 + M2 10 + M3 8)
 python3 scripts/e2e_m1.py       # 54/54, both serve and --no-ui
 python3 scripts/e2e_m2.py       # 102/102, both serve and --no-ui, fake ssh
+python3 scripts/e2e_m3.py       # 60/60, both serve and --no-ui, fake ssh
+python3 scripts/parity_diff.py  # optional: needs python textfsm, else OWED
 python3 scripts/hooks/check.py  # credential scan
 ```
 
@@ -224,7 +267,13 @@ E2E proves, among other things: injection rejection, pack
 publish/hash, Raw + TextFSM sample verdicts, warning-ack gate,
 idempotent run replay, zero-applicable = UNKNOWN, stale N/A =
 UNKNOWN, and a planted secret absent from database/WAL bytes.
-M2 E2E additionally proves, against the fake ssh shim: no collection
+M3 E2E additionally proves: seeded whole-router packs for all four
+vendors, healthy PASS and degraded FAIL (BGP/OSPF/default-route/
+IPsec counters/CPU) via fake-SSH collection for EOS+Junos+FortiOS,
+selector NOT APPLICABLE (never PASS) and applicable→N/A compare
+FAIL, pagination session-setup in ssh argv and audit, and YAML
+export→validate→import hash stability with free-form/secret-deny
+rejection. M2 E2E additionally proves, against the fake ssh shim: no collection
 before enrollment and probe-enrolls-nothing (no TOFU), host-key
 mismatch refuses with ssh never invoked (shim invocation log), auth
 failure = UNKNOWN with circuit breaker opening and blocking further

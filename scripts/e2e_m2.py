@@ -94,7 +94,7 @@ def run_mode(port, no_ui, tmp):
             try:
                 s, v = req(port, "GET", "/api/health"); break
             except Exception: time.sleep(0.1)
-        check(f"{port} health 0.2.0 fake-ssh", s == 200 and v["version"] == "0.2.0" and v["tier"] == "fake-ssh", str(v))
+        check(f"{port} health 0.3.0 fake-ssh", s == 200 and v["version"] == "0.3.0" and v["tier"] == "fake-ssh", str(v))
         try:
             with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=5) as r:
                 html = r.read().decode()
@@ -103,7 +103,7 @@ def run_mode(port, no_ui, tmp):
             check(f"{port} gui devices+compare", no_ui and e.code == 404)
         s, v = req(port, "GET", "/api/openapi.json", vw)
         check(f"{port} openapi m2 paths", s == 200 and "/api/devices" in v["paths"]
-              and "/api/collection-runs" in v["paths"] and v["info"]["version"] == "0.2.0")
+              and "/api/collection-runs" in v["paths"] and v["info"]["version"] == "0.3.0")
         # pack publish
         s, v = req(port, "POST", "/api/packs", op, PACK)
         check(f"{port} pack publish", s == 201, str(v))
@@ -168,7 +168,7 @@ def run_mode(port, no_ui, tmp):
         ssh_calls = [i for i in inv if i["bin"] == "ssh"]
         check(f"{port} ssh strict options + catalogue cmd",
               any("StrictHostKeyChecking=yes" in i["argv"] for i in ssh_calls)
-              and any(i["argv"][-1] == "show ip bgp summary" for i in ssh_calls))
+              and any(i["argv"][-1] == "terminal length 0\nshow ip bgp summary" for i in ssh_calls))  # M3 catalogue session-setup prefix
         check(f"{port} credential not in ssh argv/log",
               "fake-cred-pass-9f3" not in json.dumps(inv))
         s, v = req(port, "GET", "/api/snapshots", vw)

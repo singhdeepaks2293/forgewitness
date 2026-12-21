@@ -1,7 +1,9 @@
 //! Constrained TextFSM subset (A7). textfsm-rust crate was not available
-//! in the local registry cache, so M1 ships an own subset behind parity
-//! fixtures vs expected tables. NOT proven: parity vs Python reference /
-//! ntc-templates corpus (release gate before real-device claims).
+//! in the local registry cache, so this ships an own subset behind a
+//! parity fixture corpus (fixtures/parity/cases.json) with a differential
+//! runner vs the Python reference (scripts/parity_diff.py, optional
+//! dependency). NOT proven: ntc-templates corpus / real vendor output
+//! (release gate before real-device claims).
 //! Supported: Value [Filldown|List|Required] NAME (regex), Start state,
 //! rules with ${NAME} or $NAME, -> Record / -> Next.Record / NoRecord.
 //! Unsupported features rejected at publish (validate_template).
@@ -133,6 +135,32 @@ pub fn parse(tpl: &str, input: &str) -> Result<Vec<BTreeMap<String, Value>>, Str
     let mut rows = vec![];
     let mut current: BTreeMap<String, Value> = BTreeMap::new();
     let mut filldown: BTreeMap<String, Value> = BTreeMap::new();
+    // Python-reference EOF semantics (parity corpus): a pending row is
+    // recorded at EOF if any value was assigned since the last record,
+    // including a retained Filldown value after a record.
+    let mut pending = false;
+    let emit = |rows: &mut Vec<BTreeMap<String, Value>>,
+                current: &BTreeMap<String, Value>,
+                filldown: &BTreeMap<String, Value>| -> Result<(), String> {
+        let mut row = BTreeMap::new();
+        let mut ok = true;
+        for d in &defs {
+            let v = current.get(&d.name).cloned()
+                .or_else(|| if d.filldown { filldown.get(&d.name).cloned() } else { None })
+                .unwrap_or_else(|| if d.list { json!([]) } else { json!("") });
+            if d.required && (v == json!("") || v == json!([])) {
+                ok = false;
+            }
+            row.insert(d.name.clone(), v);
+        }
+        if ok {
+            rows.push(row);
+            if rows.len() > MAX_ROWS {
+                return Err("too many rows".into());
+            }
+        }
+        Ok(())
+    };
     for line in input.lines() {
         if start.elapsed() > Duration::from_millis(500) {
             return Err("parse time limit exceeded".into());
@@ -141,6 +169,7 @@ pub fn parse(tpl: &str, input: &str) -> Result<Vec<BTreeMap<String, Value>>, Str
             if let Some(caps) = re.captures(line) {
                 for d in &defs {
                     if let Some(m) = caps.name(&d.name) {
+                        pending = true;
                         let v = m.as_str().to_string();
                         if d.list {
                             let arr = current.entry(d.name.clone()).or_insert_with(|| json!([]));
@@ -156,35 +185,21 @@ pub fn parse(tpl: &str, input: &str) -> Result<Vec<BTreeMap<String, Value>>, Str
                     }
                 }
                 if *record {
-                    // Filldown + Required + normalization ([] not [""], "" scalar)
-                    let mut row = BTreeMap::new();
-                    let mut ok = true;
-                    for d in &defs {
-                        let v = current.get(&d.name).cloned()
-                            .or_else(|| if d.filldown { filldown.get(&d.name).cloned() } else { None })
-                            .unwrap_or_else(|| if d.list { json!([]) } else { json!("") });
-                        if d.required && (v == json!("") || v == json!([])) {
-                            ok = false;
-                        }
-                        row.insert(d.name.clone(), v);
-                    }
-                    if ok {
-                        rows.push(row);
-                        if rows.len() > MAX_ROWS {
-                            return Err("too many rows".into());
-                        }
-                    }
+                    emit(&mut rows, &current, &filldown)?;
                     current.retain(|k, _| defs.iter().any(|d| &d.name == k && d.filldown));
-                    // clear list accumulators after record
                     for d in &defs {
                         if d.list {
                             current.remove(&d.name);
                         }
                     }
+                    pending = current.values().any(|v| *v != json!("") && *v != json!([]));
                 }
                 break;
             }
         }
+    }
+    if pending {
+        emit(&mut rows, &current, &filldown)?;
     }
     Ok(rows)
 }
@@ -194,7 +209,32 @@ pub fn builtin_template(id: &str) -> Option<&'static str> {
         "iosxe_bgp_summary" => "Value PEER (\\d+\\.\\d+\\.\\d+\\.\\d+)\nValue STATE (\\S+)\nValue PREFIXES (\\d+)\n\nStart\n  ^${PEER}\\s+\\d+\\s+\\d+\\s+\\d+\\s+\\d+\\s+\\d+\\s+\\S+\\s+\\S+\\s+\\S+\\s+${STATE}\\s+${PREFIXES} -> Record\n",
         "ospf_neighbors" => "Value NEIGHBOR (\\d+\\.\\d+\\.\\d+\\.\\d+)\nValue STATE (\\S+)\nValue INTERFACE (\\S+)\n\nStart\n  ^${NEIGHBOR}\\s+\\d+\\s+${STATE}\\s+\\S+\\s+\\S+\\s+${INTERFACE} -> Record\n",
         "interface_status" => "Value INTERFACE (\\S+)\nValue STATUS (connected|notconnect|disabled|up|down)\n\nStart\n  ^${INTERFACE}\\s+.*\\s${STATUS}\\s -> Record\n",
+        "junos_bgp_summary" => "Value PEER (\\d+\\.\\d+\\.\\d+\\.\\d+)\nValue STATE (\\S+)\nValue PREFIXES (\\d+)\n\nStart\n  ^${PEER}\\s+\\d+\\s+\\d+\\s+\\d+\\s+\\d+\\s+\\d+\\s+\\d+\\s+\\S+\\s+${STATE}\\s+${PREFIXES} -> Record\n",
+        "fortios_bgp_summary" => "Value PEER (\\d+\\.\\d+\\.\\d+\\.\\d+)\nValue STATE (\\S+)\nValue PREFIXES (\\d+)\n\nStart\n  ^${PEER}\\s+\\d+\\s+\\d+\\s+\\d+\\s+\\d+\\s+\\d+\\s+\\S+\\s+\\S+\\s+\\S+\\s+${STATE}\\s+${PREFIXES} -> Record\n",
+        "junos_ospf_neighbors" => "Value NEIGHBOR (\\d+\\.\\d+\\.\\d+\\.\\d+)\nValue INTERFACE (\\S+)\nValue STATE (\\S+)\n\nStart\n  ^${NEIGHBOR}\\s+${INTERFACE}\\s+${STATE}\\s -> Record\n",
+        "fortios_ospf_neighbors" => "Value NEIGHBOR (\\d+\\.\\d+\\.\\d+\\.\\d+)\nValue STATE (\\S+)\nValue INTERFACE (\\S+)\n\nStart\n  ^${NEIGHBOR}\\s+\\d+\\s+${STATE}\\s+\\S+\\s+\\S+\\s+${INTERFACE} -> Record\n",
         "vlan_list" => "Value VLAN_ID (\\d+)\nValue NAME (\\S+)\nValue STATUS (active|suspended)\n\nStart\n  ^${VLAN_ID}\\s+${NAME}\\s+${STATUS} -> Record\n",
         _ => return None,
     })
+}
+
+/// Explicit parity normalization (A7): representation differences are
+/// normalized before comparison — a List holding only "" (Python
+/// reference emits [""] for an untouched List in some paths) becomes
+/// [], empty-string list entries are dropped, scalars stay "".
+pub fn normalize_value(v: &Value) -> Value {
+    match v {
+        Value::Array(a) => {
+            let kept: Vec<Value> = a.iter()
+                .filter(|x| **x != json!(""))
+                .map(normalize_value).collect();
+            Value::Array(kept)
+        }
+        Value::Object(m) => Value::Object(
+            m.iter().map(|(k, x)| (k.clone(), normalize_value(x))).collect()),
+        other => other.clone(),
+    }
+}
+pub fn normalize_rows(rows: &[BTreeMap<String, Value>]) -> Value {
+    normalize_value(&json!(rows))
 }

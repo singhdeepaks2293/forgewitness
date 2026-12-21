@@ -1,0 +1,12 @@
+{
+ "vendor": "junos",
+ "label": "degraded overrides over healthy fixture",
+ "outputs": {
+  "show bgp summary": "10.0.0.1 65001 100 100 5 0 0 01:00:00 Active 0\n",
+  "show ospf neighbor": "10.0.0.2 ge-0/0/0 Init 10.0.0.1 128 30\n",
+  "show route 0.0.0.0/0": "% Network not in table\n",
+  "show security ipsec statistics": "encrypt packets: 0 decrypt packets: 0\n",
+  "show interfaces gr-0/0/0": "gr-0/0/0 down down\ninput packets: 5000 output packets: 4800\n",
+  "show chassis routing-engine": "CPU utilization: 97%\n"
+ }
+}
