@@ -75,6 +75,6 @@ fn approval_pin_carries_pack_version_additively() {
     // Legacy pin shape still readable (pack_version null).
     let old = approval_pin("pack-1", "abc", &intent, None, "leaf-01", None);
     assert_eq!(old["pack_version"], json!(null));
-    assert_eq!(VERSION, "0.4.0");
+    assert_eq!(VERSION, "0.5.0");
     assert_eq!(CONTRACT, "forgecheck/1");
 }

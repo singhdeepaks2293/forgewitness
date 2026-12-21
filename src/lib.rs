@@ -2,11 +2,14 @@
 //! engine, verdict algebra, compare, redaction (M1), read-only SSH
 //! collection with pinned host keys (M2, src/collect.rs), M3
 //! whole-router seeded packs, Junos/FortiOS catalogue, YAML authoring
-//! and a TextFSM parity corpus, plus M4 ForgeCTM adapter gate
-//! semantics + scoped adapter actor (mock/fixture/fake-ssh proven).
+//! and a TextFSM parity corpus, M4 ForgeCTM adapter gate semantics +
+//! scoped adapter actor, plus M5 scheduled deep checks (records, not
+//! alerts), ForgeProbe external tests and upgrade soak
+//! (mock/fixture/fake-ssh proven; live ForgeCTM smoke fixture-tier).
 //! No real device contact is claimed.
 //! Plan: docs/plan-v2.2.md (11A/11B/11C normative).
 pub mod collect;
+pub mod m5;
 pub mod seeded;
 pub mod textfsm;
 
@@ -19,8 +22,8 @@ use std::collections::BTreeMap;
 pub const CONTRACT: &str = "forgecheck/1"; // name-independent wire id (E2)
 pub const CATALOGUE_VERSION: &str = "catalogue/2"; // M3: Junos/FortiOS + MP-BGP/IPsec/GRE/health
 pub const ENGINE_VERSION: &str = "forgewitness-engine/2 textfsm-subset/1";
-pub const VERSION: &str = "0.4.0";
-pub const TIER: &str = "fake-ssh"; // M3 proven vs fixture/fake ssh shim; no real device verified
+pub const VERSION: &str = "0.5.0";
+pub const TIER: &str = "fake-ssh"; // proven vs fixture/fake ssh shim + mock ForgeProbe + live ForgeCTM smoke (fixture tier); no real device verified
 pub const FRESHNESS_TTL_SECS: i64 = 900; // inventory/intent N/A source (P1-c)
 pub const PRE_RUN_TTL_SECS: i64 = 3600;
 pub const RUN_TTL_SECS: i64 = 86400;
@@ -401,6 +404,46 @@ pub fn validate_pack(pack: &Value) -> Result<Value, String> {
         if !matches!(stage, "pre" | "post" | "both" | "health") {
             return Err(format!("check {cname} bad stage"));
         }
+        // M5 external check: verdict consumed from ForgeProbe
+        // (ping/DNS/HTTP/port). No catalogue command, no device SSH.
+        let kind = co.get("kind").and_then(|v| v.as_str()).unwrap_or("catalogue");
+        if kind == "external" {
+            let ext = co.get("external").ok_or(format!("check {cname} external spec required"))?;
+            let probe_kind = ext.get("probe_kind").and_then(|v| v.as_str()).unwrap_or("");
+            if m5::normalize_probe_kind(probe_kind).is_none() {
+                return Err(format!("check {cname} external.probe_kind must be icmp|ping|dns|http|tcp|port"));
+            }
+            let has_ref = ["check_id", "target", "probe_name"].iter()
+                .any(|k| ext.get(k).and_then(|v| v.as_str()).map(|x| !x.is_empty()).unwrap_or(false));
+            if !has_ref {
+                return Err(format!("check {cname} external needs check_id, target, or probe_name"));
+            }
+            for k in ["check_id", "target", "probe_name"] {
+                if let Some(v) = ext.get(k).and_then(|v| v.as_str()) {
+                    if v.len() > 300 || v.chars().any(|c| c.is_control() || matches!(c, ';' | '|' | '`')) {
+                        return Err(format!("check {cname} external.{k} invalid"));
+                    }
+                }
+            }
+            let exp = co.get("expect").cloned().unwrap_or(json!({"op": "external_ok"}));
+            if exp.get("op").and_then(|v| v.as_str()) != Some("external_ok") {
+                return Err(format!("check {cname} external expect.op must be external_ok"));
+            }
+            let on_fail = co.get("on_fail").and_then(|v| v.as_str()).unwrap_or("block");
+            if !matches!(on_fail, "block" | "warn") {
+                return Err(format!("check {cname} on_fail block|warn"));
+            }
+            if let Some(svc) = co.get("service") {
+                let svc = svc.as_str().ok_or("check.service must be string")?;
+                if !seeded::SERVICES.contains(&svc) {
+                    return Err(format!("check {cname} unknown service {svc}"));
+                }
+            }
+            continue;
+        }
+        if kind != "catalogue" {
+            return Err(format!("check {cname} kind must be catalogue|external"));
+        }
         let cmd_id = co.get("catalogue_id").and_then(|v| v.as_str()).ok_or("check.catalogue_id required (catalogue only)")?;
         let entry = catalogue_entry(cmd_id).ok_or(format!("unknown catalogue_id {cmd_id}"))?;
         if entry.vendor != vendor {
@@ -530,6 +573,8 @@ fn expect_value(exp: &Value, intent_values: &Map<String, Value>) -> Value {
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct CheckResult {
     pub name: String,
+    #[serde(default = "default_check_kind")]
+    pub kind: String, // catalogue|external (M5)
     pub verdict: String, // PASS|FAIL|UNKNOWN|NOT_APPLICABLE (per-check, E4-C3)
     pub on_fail: String,
     pub command: Option<String>,
@@ -541,6 +586,7 @@ pub struct CheckResult {
     pub parsed: Option<Value>,
     pub reason: String,
 }
+fn default_check_kind() -> String { "catalogue".into() }
 fn num(v: &Value) -> Option<f64> {
     v.as_f64().or_else(|| v.as_str().and_then(|s| s.parse().ok()))
 }
@@ -579,8 +625,9 @@ pub fn evaluate_check(check: &Value, intent_values: &Map<String, Value>, sample:
     let name = check.get("name").and_then(|v| v.as_str()).unwrap_or("?").to_string();
     let on_fail = check.get("on_fail").and_then(|v| v.as_str()).unwrap_or("block").to_string();
     let cat_id = check.get("catalogue_id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let check_kind = check.get("kind").and_then(|v| v.as_str()).unwrap_or("catalogue").to_string();
     let base = |verdict: &str, reason: &str, cmd: Option<String>, actual: Value, parsed: Option<Value>, red: String| CheckResult {
-        name: name.clone(), verdict: verdict.into(), on_fail: on_fail.clone(),
+        name: name.clone(), kind: check_kind.clone(), verdict: verdict.into(), on_fail: on_fail.clone(),
         command: cmd, catalogue_id: cat_id.clone(),
         expected: check.get("expect").cloned().unwrap_or(Value::Null),
         actual, evidence_hash: evidence_hash(&red), redacted_sample: red, parsed,
@@ -597,6 +644,39 @@ pub fn evaluate_check(check: &Value, intent_values: &Map<String, Value>, sample:
             }
             return base("NOT_APPLICABLE", sel.get("reason").and_then(|v| v.as_str()).unwrap_or("not configured"), None, json!({"selector": sel}), None, String::new());
         }
+    }
+    if check.get("kind").and_then(|v| v.as_str()) == Some("external") {
+        // M5: sample is the ForgeProbe verdict document injected by
+        // the runner (live fetch or fixture). Missing/down = UNKNOWN.
+        let ext = check.get("external").cloned().unwrap_or(json!({}));
+        let probe_kind = ext.get("probe_kind").and_then(|v| v.as_str())
+            .and_then(m5::normalize_probe_kind).unwrap_or("icmp");
+        let mut r = match sample {
+            None => base("UNKNOWN", "forgeprobe external verdict unavailable (down/unconfigured/no sample)",
+                         None, json!({"source": "forgeprobe", "probe_kind": probe_kind,
+                                      "external": ext}), None, String::new()),
+            Some(text) => {
+                let doc: Value = serde_json::from_str(text)
+                    .unwrap_or_else(|_| json!({"status": text.trim()}));
+                let status = doc.get("status").and_then(|v| v.as_str()).unwrap_or("UNKNOWN");
+                let verdict = match status {
+                    "OK" | "PASS" => "PASS",
+                    "PROBLEM" | "FAIL" => "FAIL",
+                    _ => "UNKNOWN",
+                };
+                let reason = doc.get("reason").and_then(|v| v.as_str())
+                    .unwrap_or("forgeprobe external verdict").to_string();
+                let actual = doc.get("actual").cloned().unwrap_or_else(|| json!({
+                    "source": "forgeprobe", "probe_kind": probe_kind, "status": status,
+                    "external": ext}));
+                base(verdict, &reason, None, actual, None, redact(text))
+            }
+        };
+        r.catalogue_id = format!("external:forgeprobe:{probe_kind}");
+        r.expected = json!({"op": "external_ok", "probe_kind": probe_kind,
+                            "external": ext,
+                            "note": "ForgeProbe owns the ping/DNS/HTTP/port test and notification; ForgeWitness consumes the verdict"});
+        return r;
     }
     let entry = match catalogue_entry(&cat_id) {
         Some(e) => e,
@@ -859,7 +939,7 @@ pub fn compare_snapshots(pre_results: &[Value], post_results: &[Value]) -> Vec<V
 /// Overall verdict over compare rows (same algebra as runs, E1/E4).
 pub fn compare_overall(rows: &[Value]) -> String {
     let results: Vec<CheckResult> = rows.iter().map(|r| CheckResult {
-        name: r["check"].as_str().unwrap_or("").into(),
+        name: r["check"].as_str().unwrap_or("").into(), kind: "catalogue".into(),
         verdict: r["transition"].as_str().unwrap_or("UNKNOWN").into(),
         on_fail: r["on_fail"].as_str().unwrap_or("block").into(),
         command: None, catalogue_id: String::new(),
@@ -914,6 +994,17 @@ pub fn openapi() -> Value {
         ("post", "/api/snapshots/compare"),
         ("get", "/api/credentials/state"), ("post", "/api/credentials/reset"),
         ("get", "/api/audit"), ("get", "/api/openapi.json"),
+        ("get", "/api/schedules"), ("post", "/api/schedules"),
+        ("get", "/api/schedules/{id}"), ("put", "/api/schedules/{id}"),
+        ("delete", "/api/schedules/{id}"),
+        ("post", "/api/schedules/{id}/run-now"),
+        ("get", "/api/schedules/{id}/records"),
+        ("post", "/api/scheduler/tick"), ("get", "/api/scheduler/status"),
+        ("get", "/api/forgeprobe/config"), ("put", "/api/forgeprobe/config"),
+        ("post", "/api/forgeprobe/test"),
+        ("post", "/api/check-runs/{id}/soak"), ("get", "/api/check-runs/{id}/soak"),
+        ("get", "/api/soaks/{id}"),
+        ("post", "/api/admin/purge"), ("post", "/api/admin/backup"),
     ];
     let mut p = Map::new();
     for (m, path) in paths {
@@ -923,6 +1014,6 @@ pub fn openapi() -> Value {
     }
     json!({"openapi": "3.0.0",
         "info": {"title": "ForgeWitness", "version": VERSION,
-                 "description": "contract forgecheck/1 (name-independent, additive only), tier=fake-ssh, M4 ForgeCTM adapter gate semantics + scoped adapter actor, mock/fixture/fake-ssh proven, no real device verified"},
+                 "description": "contract forgecheck/1 (name-independent, additive only), tier=fake-ssh, M5 scheduled deep checks (records not alerts) + ForgeProbe external tests + upgrade soak + retention/backup, mock/fixture/fake-ssh proven, live ForgeCTM smoke fixture-tier, no real device verified"},
         "paths": Value::Object(p)})
 }

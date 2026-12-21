@@ -78,7 +78,7 @@ fn engine_raw_textfsm_and_unknown() {
 }
 #[test]
 fn verdict_algebra_edges() {
-    let mk = |v: &str, f: &str| CheckResult { name: "c".into(), verdict: v.into(), on_fail: f.into(),
+    let mk = |v: &str, f: &str| CheckResult { name: "c".into(), kind: "catalogue".into(), verdict: v.into(), on_fail: f.into(),
         command: None, catalogue_id: "eos.version".into(), expected: json!(null), actual: json!(null),
         evidence_hash: "".into(), redacted_sample: "".into(), parsed: None, reason: "".into() };
     assert_eq!(overall_verdict(&[]), "UNKNOWN"); // zero applicable

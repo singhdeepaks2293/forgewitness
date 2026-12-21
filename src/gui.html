@@ -1,6 +1,6 @@
 <!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>ForgeWitness M4 — ForgeCTM adapter, mock/fixture/fake-ssh proven</title>
+<title>ForgeWitness M5 — scheduled deep checks, ForgeProbe external, soak; mock/fixture/fake-ssh proven</title>
 <style>body{font-family:system-ui,sans-serif;margin:0;background:#0f172a;color:#e2e8f0}
 header{padding:14px 20px;background:#1e293b;display:flex;gap:16px;align-items:center}
 .badge{background:#b45309;color:#fff;padding:2px 10px;border-radius:10px;font-size:12px}
@@ -10,7 +10,7 @@ input,textarea,select{background:#0f172a;color:#e2e8f0;border:1px solid #475569;
 pre{white-space:pre-wrap;background:#020617;padding:10px;border-radius:8px;overflow:auto}
 table{border-collapse:collapse}td,th{border:1px solid #475569;padding:5px 9px}
 .pass{color:#4ade80}.fail{color:#f87171}.unknown{color:#fbbf24}</style></head><body>
-<header><h2 style="margin:0">ForgeWitness</h2><span class="badge">M4 MOCK/FIXTURE/FAKE-SSH — ForgeCTM adapter gates, catalogue-only, no real device verified</span>
+<header><h2 style="margin:0">ForgeWitness</h2><span class="badge">M5 MOCK/FIXTURE/FAKE-SSH — schedules + ForgeProbe external + soak, catalogue-only, no real device verified</span>
 <span>contract forgecheck/1 · catalogue-only commands</span></header>
 <main>
 <section><h3>Login</h3><input id="token" type="password" placeholder="Bearer token">
@@ -78,6 +78,39 @@ table{border-collapse:collapse}td,th{border:1px solid #475569;padding:5px 9px}
 <div id="compareOut"></div></section>
 <section><h3>Credential circuit breakers (references only, never secret values)</h3>
 <button onclick="loadBreakers()">Load breaker state</button><pre id="breakers"></pre></section>
+
+<section><h3>Scheduled deep checks (records, not alerts — ForgeProbe owns notification)</h3>
+<p>Scheduled runs are periodic deep checks with jitter and maintenance suppression. They produce <b>records</b> only: ForgeWitness never alerts/pages/tickets/applies — <b>ForgeProbe owns monitoring and notification</b> and may consume these verdicts. Minimum interval and per-device rate budget are enforced; too-frequent schedules are rejected. Scheduled runs never enroll host keys: a missing/mismatched pin records UNKNOWN.</p>
+<button onclick="loadSchedules()">Load schedules</button>
+<button onclick="schedulerTick()">Run scheduler tick now</button>
+<textarea id="sched" rows="5" placeholder='{"name":"nightly-deep","pack_id":"pack-...","device_id":"dev-...","interval_secs":3600,"jitter_secs":120,"enabled":true,"intent":{},"maintenance_windows":[{"start":0,"end":0,"reason":""}]}'></textarea>
+<button onclick="createSchedule()">Create schedule</button>
+<input id="schedId" placeholder="schedule id (records / run-now / delete)">
+<button onclick="loadRecords()">Load records</button>
+<button onclick="runNow()">Run now (scheduled actor)</button>
+<button onclick="deleteSchedule()">Delete schedule</button>
+<pre id="schedOut"></pre></section>
+<section><h3>ForgeProbe external tests (ping/DNS/HTTP/port verdicts)</h3>
+<p>ForgeProbe owns the external tests and notification; ForgeWitness consumes verdicts as <code>kind:"external"</code> pack checks. ForgeProbe down/unconfigured = UNKNOWN, never PASS. Token by env reference only.</p>
+<button onclick="loadProbeCfg()">Load ForgeProbe config</button>
+<input id="probeBase" placeholder="base URL e.g. http://127.0.0.1:8420">
+<input id="probeRef" placeholder="token_ref env:NAME (never the token)">
+<button onclick="saveProbeCfg()">Save config (admin)</button>
+<textarea id="probeTest" rows="3" placeholder='{"probe_kind":"ping","target":"10.0.0.5"}'></textarea>
+<button onclick="testProbe()">Test external verdict</button>
+<pre id="probeOut"></pre></section>
+<section><h3>Upgrade soak (Verified only after soak PASS)</h3>
+<p>Post-check soak re-runs and compares flap/error/crash deltas vs the post baseline. Soak FAIL/UNKNOWN blocks Verified; rollback is <b>offered only</b>, never automatic.</p>
+<input id="soakRun" placeholder="post run id">
+<textarea id="soakCfg" rows="3" placeholder='{"duration_secs":1800,"interval_secs":300,"wait":false}'></textarea>
+<button onclick="startSoak()">Start soak</button>
+<button onclick="loadSoak()">Load soak</button>
+<pre id="soakOut"></pre></section>
+<section><h3>Admin: retention purge + backup</h3>
+<p>Retention defaults raw 30d / parsed 90d / verdicts 365d, purge audited. Backup = DB snapshot + config JSON (token values and evidence key never included); restore via CLI after stopping serve.</p>
+<button onclick="purgeDry()">Purge dry-run</button>
+<button onclick="backup()">Create backup (admin)</button>
+<pre id="adminOut"></pre></section>
 <section><h3>Runs / evidence</h3><button onclick="loadRuns()">Load runs</button><pre id="runs"></pre></section>
 </main><script>
 let tok=sessionStorage.getItem('fa_token')||'';
@@ -137,5 +170,19 @@ function addCheck(){let p;try{p=JSON.parse(document.getElementById('pack').value
  if(feService.value)c.service=feService.value;
  p.checks=p.checks||[];p.checks.push(c);
  document.getElementById('pack').value=JSON.stringify(p,null,2)}
+
+async function loadSchedules(){const [s,v]=await api('GET','/api/schedules');schedOut.textContent=JSON.stringify(v,null,2)}
+async function createSchedule(){const b=JSON.parse(sched.value);const [s,v]=await api('POST','/api/schedules',b);schedOut.textContent=JSON.stringify(v,null,2);if(v.id)schedId.value=v.id}
+async function loadRecords(){const [s,v]=await api('GET','/api/schedules/'+schedId.value+'/records');schedOut.textContent=JSON.stringify(v,null,2)}
+async function runNow(){const [s,v]=await api('POST','/api/schedules/'+schedId.value+'/run-now',{});schedOut.textContent=JSON.stringify(v,null,2)}
+async function deleteSchedule(){const [s,v]=await api('DELETE','/api/schedules/'+schedId.value);schedOut.textContent=JSON.stringify(v,null,2)}
+async function schedulerTick(){const [s,v]=await api('POST','/api/scheduler/tick',{});schedOut.textContent=JSON.stringify(v,null,2)}
+async function loadProbeCfg(){const [s,v]=await api('GET','/api/forgeprobe/config');probeOut.textContent=JSON.stringify(v,null,2)}
+async function saveProbeCfg(){const [s,v]=await api('PUT','/api/forgeprobe/config',{base_url:probeBase.value.trim(),token_ref:probeRef.value.trim()});probeOut.textContent=JSON.stringify(v,null,2)}
+async function testProbe(){const b=JSON.parse(probeTest.value);const [s,v]=await api('POST','/api/forgeprobe/test',b);probeOut.textContent=JSON.stringify(v,null,2)}
+async function startSoak(){const b=JSON.parse(soakCfg.value);const [s,v]=await api('POST','/api/check-runs/'+soakRun.value+'/soak',b);soakOut.textContent=JSON.stringify(v,null,2)}
+async function loadSoak(){const [s,v]=await api('GET','/api/check-runs/'+soakRun.value+'/soak');soakOut.textContent=JSON.stringify(v,null,2)}
+async function purgeDry(){const [s,v]=await api('POST','/api/admin/purge',{dry_run:true});adminOut.textContent=JSON.stringify(v,null,2)}
+async function backup(){const [s,v]=await api('POST','/api/admin/backup',{});adminOut.textContent=JSON.stringify(v,null,2)}
 loadPicker();
 </script></body></html>

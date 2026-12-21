@@ -58,8 +58,8 @@ def run_mode(port, no_ui, tmp):
             try:
                 s, v = req(port, "GET", "/api/health"); break
             except Exception: time.sleep(0.1)
-        check(f"{port} health 0.4.0 adapter contract",
-              s == 200 and v["version"] == "0.4.0" and v["contract"] == "forgecheck/1"
+        check(f"{port} health 0.5.0 adapter contract",
+              s == 200 and v["version"] == "0.5.0" and v["contract"] == "forgecheck/1"
               and "cannot" in json.dumps(v.get("adapter", {})), str(v)[:300])
         s, v = req(port, "POST", "/api/packs", op, PACK)
         pack_id, pack_hash, pack_ver = v["id"], v["hash"], v["version"]
@@ -143,8 +143,8 @@ def run_mode(port, no_ui, tmp):
             s, _ = req(port, method, path, ad, body)
             check(f"{port} adapter cannot access operator run {path.split('/')[-1]}", s == 403, str(s))
         s, spec = req(port, "GET", "/api/openapi.json", ad)
-        check(f"{port} openapi 0.4.0 forgecheck/1",
-              spec["info"]["version"] == "0.4.0" and "forgecheck/1" in spec["info"]["description"])
+        check(f"{port} openapi 0.5.0 forgecheck/1",
+              spec["info"]["version"] == "0.5.0" and "forgecheck/1" in spec["info"]["description"])
     finally:
         proc.terminate()
         try: proc.wait(timeout=5)

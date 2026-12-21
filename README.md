@@ -29,7 +29,7 @@ authority**: it never pushes config, never auto-rollbacks, never
 auto-raises tickets. RunForge executes changes, ForgeCTM owns
 approval, ForgeSoT owns intent, ForgeProbe owns monitoring.
 
-## Status: M4, mock/fixture/fake-SSH proven (no real device yet)
+## Status: M5 final milestone built, mock/fixture/fake-SSH proven (no real device yet)
 
 | Milestone | Scope | Status |
 |---|---|---|
@@ -37,17 +37,25 @@ approval, ForgeSoT owns intent, ForgeProbe owns monitoring.
 | M2 | Read-only SSH collection, device registry, pinned host keys, snapshots, compare | **Built** (0.2.0, fake-SSH labelled) |
 | M3 | Whole-router seeded packs (BGP/MP-BGP/OSPF/IPsec/GRE/health/management), Junos+FortiOS catalogue, YAML authoring, TextFSM parity corpus | **Built** (0.3.0, fixture/fake-SSH labelled); lab packet capture still owed |
 | M4 | ForgeCTM adapter: pack pinned into approval, pre/post gates, scoped adapter actor | **Built** (0.4.0, mock/fixture-labelled; ForgeCTM side in forgectm 0.6.0) |
-| M5 | Scheduled deep checks, ForgeProbe external tests, upgrade soak | Gated |
+| M5 | Scheduled deep checks, ForgeProbe external tests, upgrade soak, retention purge, backup/restore | **Built** (0.5.0, mock/fixture/fake-SSH labelled; live ForgeCTM two-sided smoke at fixture tier) |
 
-**Honesty label: M4 is proven against a mock ForgeCTM client scenario (`scripts/e2e_m4.py`), fixture outputs and a fake
-`ssh` shim only.** Collection runs catalogue commands over SSH with
-pinned host keys, but every test so far used scripted fake
-EOS/IOS-XE/Junos/FortiOS outputs (`fixtures/whole-router/`, not
-claimed byte-exact vendor output) — no real device has been
-contacted. Packet capture was attempted in the build environment
-and denied (CAP_NET_RAW dropped); see
-[CAPTURE-LOG.md](CAPTURE-LOG.md). Real-device claims need lab
-packet capture, which remains owed. Design: [docs/plan-v2.2.md](docs/plan-v2.2.md), agreed 3/3
+**Honesty label: all milestones M1–M5 are built and proven against
+fixture outputs, a fake `ssh` shim, a mock ForgeProbe server, and —
+new in M5 — a live two-sided smoke running the real ForgeWitness and
+real ForgeCTM binaries together locally (`scripts/e2e_m5.py`:
+adapter config, pack attach with device_map, pre-check PASS via
+fake-SSH collection, approve, submit, post-check PASS, plan
+completed; fake RunForge + ForgeCTM fake-device).** That closes the
+M4 mock-only gap at fixture tier: the two binaries speak
+`forgecheck/1` live, but no real device, real ForgeProbe, or real
+RunForge has been contacted, and fixture outputs
+(`fixtures/whole-router/`) are not claimed byte-exact vendor output.
+Packet capture was attempted in the build environment and denied
+(CAP_NET_RAW dropped); see [CAPTURE-LOG.md](CAPTURE-LOG.md).
+**Owed before any real-device claim: lab packet capture with a
+written capture log, real-switch SSH/SNMP verification, and
+TextFSM parity against the ntc-templates corpus / real vendor
+output.** Design: [docs/plan-v2.2.md](docs/plan-v2.2.md), agreed 3/3
 (Muse + Qwen4-Max + ChatGPT). Wire contract `forgecheck/1` is
 name-independent by design. (Name history: ForgeCheck and
 ForgeAttest both turned out to be taken; renamed ForgeWitness
@@ -73,7 +81,73 @@ A service that is not configured is **NOT APPLICABLE** — never
 counted as PASS. A service present in pre but gone in post is
 FAIL/UNKNOWN, never silently N/A.
 
-## What M1+M2+M3+M4 have
+## What M1–M5 have
+
+- **Scheduled deep checks (M5)**: schedules CRUD API + GUI
+  (pack, device, interval, jitter, enabled, intent,
+  configured_services, maintenance windows). Minimum interval
+  (default 300s, `FORGEWITNESS_SCHEDULE_MIN_INTERVAL_SECS`) and a
+  per-device rate budget (default 12 runs/hour,
+  `FORGEWITNESS_SCHEDULE_RATE_BUDGET_PER_HOUR`) are enforced at
+  create/update — too-frequent schedules are **rejected**, not
+  clamped — and again at runtime (`rate_limited` record, no run).
+  Jitter is deterministic per schedule slot. Maintenance windows
+  suppress: the tick records `suppressed` and does not run.
+  **Records, not alerts**: ForgeWitness never pages/tickets/applies;
+  **ForgeProbe owns monitoring and notification** and may consume
+  these verdicts (boundary stated in GUI + API). Runs and audit
+  carry the scheduled actor identity `scheduled:{schedule_id}`;
+  that actor has no API rights and can never enroll host keys — a
+  missing/mismatched pin records an UNKNOWN run with no SSH attempt.
+  Scheduler loop runs in both `serve` and `serve --no-ui`
+  (`FORGEWITNESS_SCHEDULER_TICK_SECS`, default 15); each due slot is
+  claimed in the DB before running so loop + manual
+  `POST /api/scheduler/tick` (testable, optional `now`) cannot
+  double-run. Records at `GET /api/schedules/{id}/records`.
+- **ForgeProbe external tests (M5)**: config base URL + token by
+  env reference only (`PUT /api/forgeprobe/config`, admin;
+  `FORGEWITNESS_FORGEPROBE_URL` / `FORGEWITNESS_FORGEPROBE_TOKEN_REF`
+  env override; plaintext token refused, https loud-unsupported).
+  Consumes ForgeProbe `GET /api/checks` (`items[]`, kind
+  icmp/dns/http/tcp, `last_status` OK/PROBLEM/UNKNOWN) and maps
+  OK→PASS, PROBLEM→FAIL, UNKNOWN/stale/missing/down→UNKNOWN
+  (never PASS). Pack checks use `kind:"external"` with
+  `external:{probe_kind: ping|dns|http|port, target|check_id|probe_name}`
+  and `expect:{op:"external_ok"}`; they appear in run results and
+  evidence with `catalogue_id:"external:forgeprobe:<kind>"` and need
+  no SSH. Proven against a mock ForgeProbe server in E2E
+  (PASS/FAIL/down=UNKNOWN, bearer token by env ref); no real
+  ForgeProbe verified.
+- **Upgrade soak (M5)**: `POST /api/check-runs/{id}/soak` on a
+  post-check run, or `soak:{duration_secs,interval_secs}` in a
+  collection request (defaults 1800/300). Soak re-runs (real
+  re-collection for collection runs; labelled `samples_sequence`
+  fixture for fixture runs) and computes flap / error-counter /
+  new-crash-marker deltas vs the post baseline. **Verified only
+  after soak PASS**; soak FAIL/UNKNOWN (or still running) blocks
+  the complete gate even when post overall PASS, with rollback
+  **offered only**, never automatic. Short intervals are accepted
+  for tests; production default is 30 min / 5 min.
+- **Retention purge complete (M5)**: `POST /api/admin/purge`
+  (admin, audited) scrubs raw evidence at the raw tier, parsed +
+  snapshots at the parsed tier, and deletes runs/evidence/schedule
+  records at the verdict tier (defaults 30/90/365 days, env
+  configurable; explicit day overrides audited, `dry_run`
+  supported). Audit is retained. The scheduler also purges daily
+  at defaults. Purged raw evidence reads back as null + `purged`
+  note, never decrypt garbage.
+- **Backup/restore (M5)**: `POST /api/admin/backup` writes a
+  consistent DB snapshot (`VACUUM INTO`) plus a config JSON
+  (retention, schedule limits, settings incl. ForgeProbe token
+  *reference*, schedules, user names/roles) under the backup dir
+  (`FORGEWITNESS_BACKUP_DIR` or `<db-dir>/backups`). Token values
+  and the evidence key are never in the backup. Restore drill:
+  stop serve, then
+  `forgewitness restore --db <db> --from <backup.db> --config <backup.config.json> --force`
+  (validates integrity + ForgeWitness tables, removes stale WAL
+  sidecars), restart with the **same vault evidence key** and the
+  users file. CLI `backup --db F --out F` also available. E2E
+  proves backup → change → restore → change gone, both modes.
 
 - **ForgeCTM adapter (M4)**: scoped `adapter` service actor —
   create/read **own** runs, evaluate gates, evidence refs only;
@@ -90,9 +164,9 @@ FAIL/UNKNOWN, never silently N/A.
   retry replays, no duplicate device hit. `forgecheck/1` unchanged
   except additive fields. ForgeCTM side (attach/pre/post gates,
   detach escape) lives in forgectm 0.6.0,
-  `docs/FORGEWITNESS-ADAPTER.md` there; both sides are
-  mock/fixture-tested, not yet against each other live or a real
-  device.
+  `docs/FORGEWITNESS-ADAPTER.md` there; both sides were
+  mock/fixture-tested at M4; M5 adds the live two-sided smoke
+  (fixture tier, see Status). No real device yet.
 
 - **Command catalogue**: 91 catalogue-only commands across EOS,
   IOS-XE, Junos (`show …`) and FortiOS (`get …`/`show …`): BGP peers
@@ -274,11 +348,12 @@ M2 collection, step by step (GUI Devices section does the same):
 ## Test
 
 ```bash
-cargo test                      # 32/32 (M1 9 + M2 10 + M3 8 + M4 5)
+cargo test                      # 39/39 (M1 9 + M2 10 + M3 8 + M4 5 + M5 7)
 python3 scripts/e2e_m1.py       # 54/54, both serve and --no-ui
 python3 scripts/e2e_m2.py       # 102/102, both serve and --no-ui, fake ssh
 python3 scripts/e2e_m3.py       # 60/60, both serve and --no-ui, fake ssh
 python3 scripts/e2e_m4.py       # 44/44, mock ForgeCTM adapter client, both modes
+python3 scripts/e2e_m5.py       # 83/83, schedules/mock ForgeProbe/soak/purge/backup-restore both modes + live ForgeCTM smoke (needs ../forgectm release binary, FORGECTM_BIN override)
 python3 scripts/parity_diff.py  # optional: needs python textfsm, else OWED
 python3 scripts/hooks/check.py  # credential scan
 ```
@@ -287,7 +362,16 @@ E2E proves, among other things: injection rejection, pack
 publish/hash, Raw + TextFSM sample verdicts, warning-ack gate,
 idempotent run replay, zero-applicable = UNKNOWN, stale N/A =
 UNKNOWN, and a planted secret absent from database/WAL bytes.
-M3 E2E additionally proves: seeded whole-router packs for all four
+M5 E2E additionally proves: schedule min-interval/rate-budget
+rejection, scheduler loop + tick, maintenance suppression record
+with no run, scheduled-actor audit/run identity, unenrolled-pin
+UNKNOWN with no enroll and no SSH, runtime rate-limit record,
+ForgeProbe ping/DNS/HTTP/port PASS, PROBLEM=FAIL and down=UNKNOWN
+against a mock ForgeProbe, soak PASS=Verified / flap FAIL and
+UNKNOWN block the complete gate (rollback offered only),
+collection auto-soak, retention purge raw/parsed/verdict tiers
+audited, backup/restore drill, and the live ForgeWitness+ForgeCTM
+pre/post gate flow. M3 E2E additionally proves: seeded whole-router packs for all four
 vendors, healthy PASS and degraded FAIL (BGP/OSPF/default-route/
 IPsec counters/CPU) via fake-SSH collection for EOS+Junos+FortiOS,
 selector NOT APPLICABLE (never PASS) and applicable→N/A compare

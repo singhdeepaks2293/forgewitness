@@ -30,7 +30,10 @@ fn load_users(p: &Path) -> Result<Vec<User>, String> {
 
 struct State {
     db: Mutex<Connection>,
+    db_path: PathBuf,
     users_path: PathBuf,
+    schedule_min_interval_secs: i64,
+    schedule_rate_budget_per_hour: i64,
     ui: bool,
     key: Option<[u8; 32]>,
     retention: (i64, i64, i64), // raw, parsed, verdict days
@@ -88,6 +91,9 @@ fn role_allowed(role: &str, action: &str) -> bool {
         "device_write" => matches!(role, "admin" | "operator"),
         "enroll" => matches!(role, "admin" | "operator"), // explicit audited operator action (A6); adapter/viewer never
         "collection_create" => matches!(role, "admin" | "operator" | "adapter"),
+        "schedule_write" => matches!(role, "admin" | "operator"),
+        // scheduled actor is internal-only: no API action is allowed
+        // for role "scheduled" (cannot enroll/publish/ack/raw).
         "admin" => role == "admin",
         _ => false,
     }
@@ -121,7 +127,25 @@ fn run(args: &[String]) -> Result<String, String> {
             Ok(format!("user {name} role={role} token hashed stored\n"))
         }
         Some("serve") => serve(args),
-        _ => Err("usage: forgewitness catalogue|user-add --users F --name N --role R --token-env VAR|serve [--bind 127.0.0.1:8791] --users F --db F [--no-ui]".into()),
+        Some("backup") => {
+            let db = PathBuf::from(req(args, "--db")?);
+            let out = PathBuf::from(req(args, "--out")?);
+            backup_db_file(&db, &out)?;
+            Ok(format!("backup written {} (config: export via POST /api/admin/backup or copy users file separately; token values are never in the DB)\n", out.display()))
+        }
+        Some("restore") => {
+            // Stop serve first: restore replaces the DB file.
+            let db = PathBuf::from(req(args, "--db")?);
+            let from = PathBuf::from(req(args, "--from")?);
+            let force = args.iter().any(|a| a == "--force");
+            restore_db_file(&db, &from, force)?;
+            if let Some(cfg_path) = arg(args, "--config") {
+                apply_backup_config(&db, &PathBuf::from(cfg_path))?;
+            }
+            Ok(format!("restored {} from {} (restart serve; evidence key must be the same vault key or evidence will not decrypt)\n",
+                db.display(), from.display()))
+        }
+        _ => Err("usage: forgewitness catalogue|user-add --users F --name N --role R --token-env VAR|serve [--bind 127.0.0.1:8791] --users F --db F [--no-ui]|backup --db F --out F|restore --db F --from F [--config F] [--force]".into()),
     }
 }
 fn serve(args: &[String]) -> Result<String, String> {
@@ -139,19 +163,42 @@ fn serve(args: &[String]) -> Result<String, String> {
          CREATE TABLE IF NOT EXISTS devices(id TEXT PRIMARY KEY,name TEXT UNIQUE,host TEXT,port INTEGER,vendor TEXT,credential_ref TEXT,host_key_fingerprint TEXT,host_key_status TEXT,created INTEGER,updated INTEGER,actor TEXT);
          CREATE TABLE IF NOT EXISTS snapshots(id TEXT PRIMARY KEY,run_id TEXT,device_id TEXT,device TEXT,stage TEXT,overall TEXT,doc TEXT,created INTEGER,actor TEXT);
          CREATE TABLE IF NOT EXISTS credential_state(credential_ref TEXT PRIMARY KEY,failures INTEGER,cooldown_until INTEGER,last_error TEXT,updated INTEGER);
-         CREATE TABLE IF NOT EXISTS run_control(run_id TEXT PRIMARY KEY,cancel INTEGER);",
+         CREATE TABLE IF NOT EXISTS run_control(run_id TEXT PRIMARY KEY,cancel INTEGER);
+         CREATE TABLE IF NOT EXISTS schedules(id TEXT PRIMARY KEY,name TEXT,pack_id TEXT,device_id TEXT,interval_secs INTEGER,jitter_secs INTEGER,enabled INTEGER,maintenance_json TEXT,intent_json TEXT,configured_services_json TEXT,next_run INTEGER,last_run INTEGER,last_status TEXT,created INTEGER,updated INTEGER,actor TEXT);
+         CREATE TABLE IF NOT EXISTS schedule_records(id INTEGER PRIMARY KEY AUTOINCREMENT,schedule_id TEXT,ts INTEGER,status TEXT,run_id TEXT,overall TEXT,reason TEXT,actor TEXT);
+         CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY,value TEXT);
+         CREATE TABLE IF NOT EXISTS soaks(id TEXT PRIMARY KEY,run_id TEXT,status TEXT,verdict TEXT,config_json TEXT,reruns_json TEXT,created INTEGER,updated INTEGER,actor TEXT);",
     ).map_err(|e| e.to_string())?;
     let retention = (
         std::env::var("FORGEWITNESS_RETENTION_RAW_DAYS").ok().and_then(|v| v.parse().ok()).unwrap_or(30),
         std::env::var("FORGEWITNESS_RETENTION_PARSED_DAYS").ok().and_then(|v| v.parse().ok()).unwrap_or(90),
         std::env::var("FORGEWITNESS_RETENTION_VERDICT_DAYS").ok().and_then(|v| v.parse().ok()).unwrap_or(365),
     );
-    let st = Arc::new(State { db: Mutex::new(conn), users_path, ui: !args.iter().any(|a| a == "--no-ui"),
+    let st = Arc::new(State { db: Mutex::new(conn), db_path: db_path.clone(), users_path, ui: !args.iter().any(|a| a == "--no-ui"),
+                     schedule_min_interval_secs: std::env::var("FORGEWITNESS_SCHEDULE_MIN_INTERVAL_SECS").ok()
+                         .and_then(|v| v.parse().ok()).filter(|v| *v >= 1)
+                         .unwrap_or(m5::DEFAULT_MIN_SCHEDULE_INTERVAL_SECS),
+                     schedule_rate_budget_per_hour: std::env::var("FORGEWITNESS_SCHEDULE_RATE_BUDGET_PER_HOUR").ok()
+                         .and_then(|v| v.parse().ok()).filter(|v| *v >= 1)
+                         .unwrap_or(m5::DEFAULT_RATE_BUDGET_PER_HOUR),
                      key: evidence_key(&db_path)?, retention,
                      breaker_threshold: std::env::var("FORGEWITNESS_CRED_BREAKER_THRESHOLD").ok()
                          .and_then(|v| v.parse().ok()).unwrap_or(3),
                      breaker_cooldown_secs: std::env::var("FORGEWITNESS_CRED_BREAKER_COOLDOWN_SECS").ok()
                          .and_then(|v| v.parse().ok()).unwrap_or(300) });
+    // M5 scheduler loop: runs in both serve and serve --no-ui.
+    // Sequential tick; each due schedule is claimed in the DB before
+    // it runs, so loop + manual tick cannot double-run a slot.
+    {
+        let st_sched = Arc::clone(&st);
+        let tick_secs: u64 = std::env::var("FORGEWITNESS_SCHEDULER_TICK_SECS").ok()
+            .and_then(|v| v.parse().ok()).unwrap_or(15).clamp(1, 3600);
+        std::thread::spawn(move || loop {
+            std::thread::sleep(std::time::Duration::from_secs(tick_secs));
+            let _ = scheduler_tick(&st_sched, now(), "scheduler-loop");
+            maybe_retention_purge(&st_sched);
+        });
+    }
     let listener = TcpListener::bind(&bind).map_err(|e| e.to_string())?;
     eprintln!("forgewitness {VERSION} serve {bind} contract={CONTRACT} tier={TIER} ui={} evidence_key={}",
         st.ui, if st.key.is_some() { "configured" } else { "UNAVAILABLE-fail-closed" });
@@ -232,7 +279,14 @@ fn handle(st: &Arc<State>, text: &str) -> Resp {
             "evidence_key_configured": st.key.is_some(),
             "retention_days":{"raw":st.retention.0,"parsed":st.retention.1,"verdicts":st.retention.2},
             "adapter":{"contract":CONTRACT,"actor_role":"adapter","can":["create/read own runs","evaluate gate without ack","evidence refs only"],"cannot":["publish packs","read raw evidence","enroll host keys","ack warnings"],"tier":"mock/fixture/fake-ssh proven; no real ForgeCTM/device verified"},
-            "device_contact":"ssh-catalogue-only; M4 proven vs mock/fixture/fake ssh shim, no real device verified","catalogue_entries":catalogue().len(),"vendors":VENDORS,"ssh_transport":"system-openssh-strict-hostkey"}));
+            "m5":{"scheduled_deep_checks":"records not alerts; ForgeProbe owns notification",
+                  "schedule_min_interval_secs":st.schedule_min_interval_secs,
+                  "schedule_rate_budget_per_hour":st.schedule_rate_budget_per_hour,
+                  "scheduler":"loop in serve and serve --no-ui; POST /api/scheduler/tick testable",
+                  "forgeprobe_external":forgeprobe_config(st),
+                  "soak":"Verified only after soak PASS; FAIL/UNKNOWN blocks, rollback offered only",
+                  "retention_backup":"POST /api/admin/purge (raw/parsed/verdicts) + POST /api/admin/backup + backup/restore CLI"},
+            "device_contact":"ssh-catalogue-only; M5 proven vs mock/fixture/fake ssh shim + mock ForgeProbe + live ForgeCTM smoke (fixture tier), no real device verified","catalogue_entries":catalogue().len(),"vendors":VENDORS,"ssh_transport":"system-openssh-strict-hostkey"}));
     }
     let body_v: Value = if body.trim().is_empty() { json!({}) }
         else { match serde_json::from_str(&body) { Ok(v) => v, Err(e) => return err(400, &format!("bad json: {e}")) } };
@@ -268,7 +322,7 @@ fn handle(st: &Arc<State>, text: &str) -> Resp {
         }
         ("POST", ["api", "packs", "test-sample"]) => {
             if let Err(r) = need("pack_write") { return r; }
-            test_sample(&body_v)
+            test_sample(st, &body_v)
         }
         // ---- M3: seeded whole-router packs + YAML authoring ----
         ("GET", ["api", "packs", "seeded"]) => {
@@ -449,7 +503,10 @@ fn handle(st: &Arc<State>, text: &str) -> Resp {
             let out: Vec<Value> = rows.iter().map(|(name, hash, enc, parsed, verdict)| {
                 let mut v = json!({"check":name,"evidence_hash":hash,"verdict":verdict,
                     "parsed":serde_json::from_str::<Value>(parsed).unwrap_or(Value::Null)});
-                if raw_ok {
+                if enc.is_empty() {
+                    v["redacted_sample"] = json!(null);
+                    v["purged"] = json!("raw evidence purged by retention policy");
+                } else if raw_ok {
                     if let Some(k) = &st.key {
                         v["redacted_sample"] = json!(decrypt(k, enc).unwrap_or_else(|_| "[decrypt failed]".into()));
                     }
@@ -515,6 +572,27 @@ fn handle(st: &Arc<State>, text: &str) -> Resp {
                     decision["evidence_ref"] = evidence_ref(id);
                     decision["ack_actor"] = if ack { json!(user.name) } else { Value::Null };
                     decision["ack_reason"] = body_v.get("ack_reason").cloned().unwrap_or(Value::Null);
+                    // M5 soak: Verified only after soak PASS. A
+                    // configured soak that is running/FAIL/UNKNOWN
+                    // blocks complete even when post overall PASS.
+                    if action == "complete" {
+                        if let Some(soak) = doc.get("soak").filter(|v| !v.is_null()) {
+                            let sv = soak["verdict"].as_str().unwrap_or("UNKNOWN");
+                            let ss = soak["status"].as_str().unwrap_or("");
+                            decision["soak"] = soak.clone();
+                            decision["verified"] = json!(sv == "PASS" && ss == "COMPLETED");
+                            if !(sv == "PASS" && ss == "COMPLETED") {
+                                decision["allowed"] = json!(false);
+                                decision["rollback_offered"] = json!(true);
+                                decision["auto_rollback"] = json!(false);
+                                decision["reason"] = json!(format!(
+                                    "soak {ss}/{sv}: not Verified; complete blocked, rollback offered only"));
+                            }
+                        } else {
+                            decision["verified"] = Value::Null;
+                            decision["soak"] = Value::Null;
+                        }
+                    }
                     let allowed = decision["allowed"].as_bool().unwrap_or(false);
                     audit(st, &user.name, &format!("gate-{action}"),
                           &format!("{id} overall={overall} effective={effective} ack={ack} allowed={allowed} stale={stale}"));
@@ -525,12 +603,22 @@ fn handle(st: &Arc<State>, text: &str) -> Resp {
         }
         ("POST", ["api", "admin", "purge"]) => {
             if let Err(r) = need("admin") { return r; }
-            let cutoff = now() - st.retention.2 * 86400;
-            let db = st.db.lock().unwrap();
-            let n = db.execute("DELETE FROM runs WHERE created<?1", params![cutoff]).unwrap_or(0);
-            drop(db);
-            audit(st, &user.name, "purge", &format!("runs={n}"));
-            jresp(200, json!({"purged_runs":n,"retention_days":st.retention.2}))
+            // Complete retention purge (M5): raw, parsed, verdicts.
+            // Defaults from env (30/90/365d); explicit day overrides
+            // are admin-only and audited (used by restore/purge drills).
+            let days = |k: &str, d: i64| body_v.get(k).and_then(|v| v.as_f64()).unwrap_or(d as f64);
+            let out = retention_purge(st, &user.name,
+                days("raw_days", st.retention.0),
+                days("parsed_days", st.retention.1),
+                days("verdict_days", st.retention.2),
+                body_v.get("dry_run").and_then(|v| v.as_bool()).unwrap_or(false));
+            jresp(200, out)
+        }
+        ("POST", ["api", "admin", "backup"]) => {
+            if let Err(r) = need("admin") { return r; }
+            match admin_backup(st, &user.name, &body_v) {
+                Ok(v) => jresp(201, v), Err(e) => err(400, &e),
+            }
         }
         ("GET", ["api", "audit"]) => {
             if let Err(r) = need("admin") { return r; }
@@ -748,6 +836,123 @@ fn handle(st: &Arc<State>, text: &str) -> Resp {
                 _ => err(404, "pre/post run or snapshot not found"),
             }
         }
+
+        // ---------------- M5: schedules ----------------
+        ("GET", ["api", "schedules"]) => {
+            if let Err(r) = need("read") { return r; }
+            jresp(200, json!({"schedules": list_schedules(st), "tier": TIER,
+                "boundary": "scheduled deep checks produce records, not alerts; ForgeProbe owns notification",
+                "min_interval_secs": st.schedule_min_interval_secs,
+                "rate_budget_per_hour": st.schedule_rate_budget_per_hour}))
+        }
+        ("POST", ["api", "schedules"]) => {
+            if let Err(r) = need("schedule_write") { return r; }
+            create_schedule(st, &user, &body_v, None)
+        }
+        ("GET", ["api", "schedules", id]) => {
+            if let Err(r) = need("read") { return r; }
+            match load_schedule(st, id) {
+                Some(v) => jresp(200, v), None => err(404, "schedule not found"),
+            }
+        }
+        ("PUT", ["api", "schedules", id]) => {
+            if let Err(r) = need("schedule_write") { return r; }
+            if load_schedule(st, id).is_none() { return err(404, "schedule not found"); }
+            create_schedule(st, &user, &body_v, Some(id))
+        }
+        ("DELETE", ["api", "schedules", id]) => {
+            if let Err(r) = need("schedule_write") { return r; }
+            let db = st.db.lock().unwrap();
+            let n = db.execute("DELETE FROM schedules WHERE id=?1", params![id]).unwrap_or(0);
+            drop(db);
+            if n == 0 { return err(404, "schedule not found"); }
+            audit(st, &user.name, "schedule-delete", id);
+            jresp(200, json!({"id": id, "deleted": true}))
+        }
+        ("GET", ["api", "schedules", id, "records"]) => {
+            if let Err(r) = need("read") { return r; }
+            jresp(200, json!({"schedule_id": id, "records": schedule_records(st, id),
+                "boundary": "records, not alerts; ForgeProbe owns notification"}))
+        }
+        ("POST", ["api", "schedules", id, "run-now"]) => {
+            if let Err(r) = need("schedule_write") { return r; }
+            // Manual trigger still runs as the scheduled actor and
+            // still honours maintenance suppression unless force.
+            let force = body_v.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
+            match run_schedule_now(st, id, now(), force, &user.name) {
+                Ok(v) => jresp(200, v), Err(e) => err(404, &e),
+            }
+        }
+        ("POST", ["api", "scheduler", "tick"]) => {
+            if let Err(r) = need("schedule_write") { return r; }
+            let at = body_v.get("now").and_then(|v| v.as_i64()).unwrap_or_else(now);
+            let records = scheduler_tick(st, at, &user.name);
+            jresp(200, json!({"tick_at": at, "records": records,
+                "boundary": "records, not alerts; ForgeProbe owns notification"}))
+        }
+        ("GET", ["api", "scheduler", "status"]) => {
+            if let Err(r) = need("read") { return r; }
+            let schedules = list_schedules(st);
+            jresp(200, json!({"scheduler": "loop in serve and serve --no-ui",
+                "min_interval_secs": st.schedule_min_interval_secs,
+                "rate_budget_per_hour": st.schedule_rate_budget_per_hour,
+                "schedules": schedules.len(),
+                "enabled": schedules.iter().filter(|x| x["enabled"].as_bool() == Some(true)).count(),
+                "boundary": "records, not alerts; ForgeProbe owns notification"}))
+        }
+        // ---------------- M5: ForgeProbe external ----------------
+        ("GET", ["api", "forgeprobe", "config"]) => {
+            if let Err(r) = need("read") { return r; }
+            jresp(200, forgeprobe_config(st))
+        }
+        ("PUT", ["api", "forgeprobe", "config"]) => {
+            if let Err(r) = need("admin") { return r; }
+            let base = body_v.get("base_url").and_then(|v| v.as_str()).unwrap_or("");
+            let tref = body_v.get("token_ref").and_then(|v| v.as_str()).unwrap_or("");
+            if let Err(e) = m5::validate_forgeprobe_config(base, tref) {
+                return err(400, &e);
+            }
+            set_setting(st, "forgeprobe_base_url", base);
+            set_setting(st, "forgeprobe_token_ref", tref);
+            audit(st, &user.name, "forgeprobe-config",
+                  &format!("base_url={base} token_ref_set={}", !tref.is_empty()));
+            jresp(200, forgeprobe_config(st))
+        }
+        ("POST", ["api", "forgeprobe", "test"]) => {
+            if let Err(r) = need("schedule_write") { return r; }
+            let spec = json!({"probe_kind": body_v.get("probe_kind").cloned().unwrap_or(json!("icmp")),
+                "check_id": body_v.get("check_id").cloned().unwrap_or(Value::Null),
+                "target": body_v.get("target").cloned().unwrap_or(Value::Null),
+                "probe_name": body_v.get("probe_name").cloned().unwrap_or(Value::Null)});
+            let (verdict, reason, actual) = fetch_probe_verdict(st, &spec);
+            audit(st, &user.name, "forgeprobe-test", &format!("verdict={verdict}"));
+            jresp(200, json!({"verdict": verdict, "reason": reason, "actual": actual,
+                "tier": TIER,
+                "note": "ForgeProbe down/unconfigured = UNKNOWN, never PASS"}))
+        }
+        // ---------------- M5: upgrade soak ----------------
+        ("POST", ["api", "check-runs", id, "soak"]) => {
+            if let Err(r) = need("schedule_write") { return r; }
+            start_soak(st, &user, id, &body_v)
+        }
+        ("GET", ["api", "check-runs", id, "soak"]) => {
+            if let Err(r) = need("read") { return r; }
+            match load_run(st, id) {
+                Some(doc) if !adapter_may_access(&user, &doc) =>
+                    err(403, "adapter actor may read only its own runs"),
+                Some(doc) => jresp(200, json!({"run_id": id,
+                    "soak": doc.get("soak").cloned().unwrap_or(Value::Null),
+                    "verified": doc.get("verified").cloned().unwrap_or(Value::Null),
+                    "overall": doc["overall"]})),
+                None => err(404, "run not found"),
+            }
+        }
+        ("GET", ["api", "soaks", id]) => {
+            if let Err(r) = need("read") { return r; }
+            match load_soak(st, id) {
+                Some(v) => jresp(200, v), None => err(404, "soak not found"),
+            }
+        }
         _ => err(404, "route not found"),
     }
 }
@@ -761,7 +966,7 @@ fn load_run(st: &State, id: &str) -> Option<Value> {
     db.query_row("SELECT doc FROM runs WHERE id=?1", params![id], |r| r.get::<_, String>(0))
         .ok().and_then(|d| serde_json::from_str(&d).ok())
 }
-fn test_sample(body_v: &Value) -> Resp {
+fn test_sample(st: &State, body_v: &Value) -> Resp {
     // {pack, intent, samples:{check:sample}, pre_samples:{}, selectors:{}}
     let pack = match body_v.get("pack") {
         Some(p) => match validate_pack(p) { Ok(n) => n, Err(e) => return err(400, &e) },
@@ -771,7 +976,8 @@ fn test_sample(body_v: &Value) -> Resp {
         Ok(i) => i, Err(e) => return err(400, &e),
     };
     let values: Map<String, Value> = intent["values"].as_object().cloned().unwrap_or_default();
-    let results = run_checks(&pack, &values, body_v);
+    let injected = inject_external_samples(st, &pack, body_v);
+    let results = run_checks(&pack, &values, &injected);
     let overall = overall_verdict(&results);
     jresp(200, json!({"tier":TIER,"overall":overall,"counts":counts(&results),
         "defaults_used":intent["defaults_used"],"results":results}))
@@ -859,7 +1065,8 @@ fn create_run(st: &State, user: &User, body_v: &Value) -> Resp {
     let stage = body_v.get("stage").and_then(|v| v.as_str()).unwrap_or("health");
     if !matches!(stage, "pre" | "post" | "health") { return err(400, "stage pre|post|health"); }
     // Stale pre baseline = UNKNOWN overall handled via pin check:
-    let mut results = run_checks(&pack, &values, body_v);
+    let injected = inject_external_samples(st, &pack, body_v);
+    let mut results = run_checks(&pack, &values, &injected);
     if stage == "post" {
         if let Some(pre_id) = body_v.get("pre_run_id").and_then(|v| v.as_str()) {
             match load_run(st, pre_id) {
@@ -894,10 +1101,11 @@ fn create_run(st: &State, user: &User, body_v: &Value) -> Resp {
                  "submit": gate_decision(&overall, "submit", false),
                  "complete": gate_decision(&overall, "complete", false),
                  "rollback_offered": overall=="FAIL" || overall=="UNKNOWN"},
-        "results": results.iter().map(|r| json!({"name":r.name,"verdict":r.verdict,"on_fail":r.on_fail,
+        "results": results.iter().map(|r| json!({"name":r.name,"kind":r.kind,"verdict":r.verdict,"on_fail":r.on_fail,
             "command":r.command,"catalogue_id":r.catalogue_id,"expected":r.expected,"actual":r.actual,
             "evidence_hash":r.evidence_hash,"parsed":r.parsed,"reason":r.reason})).collect::<Vec<_>>(),
         "created": now(), "actor": user.name, "run_ttl_secs": RUN_TTL_SECS,
+        "soak": Value::Null, "verified": Value::Null,
         "idempotent_replay": false,
     });
     {
@@ -1067,6 +1275,7 @@ fn create_collection_run(st: &Arc<State>, user: &User, body_v: &Value) -> Resp {
         "pre_run_id": body_v.get("pre_run_id").cloned().unwrap_or(Value::Null),
         "intent": intent, "overall": "UNKNOWN", "results": [],
         "convergence": {"timeout_secs": timeout_secs, "poll_interval_ms": poll_ms, "attempts": 0},
+        "request": body_v, "soak": Value::Null, "verified": Value::Null,
         "created": now(), "actor": user.name, "idempotent_replay": false,
         "transport": "ssh catalogue-only, pinned host key, credential by reference",
     });
@@ -1168,7 +1377,7 @@ fn execute_collection(st: &Arc<State>, job: CollectionJob) {
         pre_run_id.as_deref(), &job.device.name, job.correlation.as_deref());
     let snapshot_id = format!("snap-{}", &sha256_hex(&job.run_id)[..16]);
     let result_docs: Vec<Value> = results.iter().map(|r| json!({
-        "name": r.name, "verdict": r.verdict, "on_fail": r.on_fail,
+        "name": r.name, "kind": r.kind, "verdict": r.verdict, "on_fail": r.on_fail,
         "command": r.command, "catalogue_id": r.catalogue_id,
         "expected": r.expected, "actual": r.actual,
         "evidence_hash": r.evidence_hash, "parsed": r.parsed,
@@ -1202,6 +1411,7 @@ fn execute_collection(st: &Arc<State>, job: CollectionJob) {
         "host_key_status": job.device.host_key_status,
         "host_key_fingerprint": job.device.host_key_fingerprint,
         "transport": "ssh catalogue-only, pinned host key, credential by reference",
+        "request": job.body, "soak": Value::Null, "verified": Value::Null,
         "created": now(), "actor": job.actor, "run_ttl_secs": RUN_TTL_SECS,
         "idempotent_replay": false,
     });
@@ -1233,6 +1443,20 @@ fn execute_collection(st: &Arc<State>, job: CollectionJob) {
     audit(st, &job.actor, "collection-complete",
           &format!("{} device={} overall={} status={} attempts={}",
                    job.run_id, job.device.name, overall, status, attempt));
+    // M5 auto-soak: post-check soak config in the collection request
+    // starts the soak; Verified only after soak PASS.
+    if job.stage == "post" && status == "COMPLETED"
+        && matches!(overall.as_str(), "PASS" | "PASS_WITH_WARNINGS")
+    {
+        if let Some(soak_cfg) = job.body.get("soak").filter(|v| v.is_object()) {
+            let actor = User { name: job.actor.clone(),
+                role: if job.actor.starts_with(m5::SCHEDULED_ACTOR_PREFIX) { "scheduled".into() } else { "operator".into() },
+                token_hash: String::new(), revoked: false };
+            let mut soak_body = soak_cfg.clone();
+            soak_body["wait"] = json!(false);
+            let _ = start_soak(st, &actor, &job.run_id, &soak_body);
+        }
+    }
 }
 /// One collection attempt: catalogue commands over SSH, evaluated by the
 /// M1 engine. Fatal transport/trust/auth errors abort remaining checks
@@ -1253,27 +1477,43 @@ fn collect_attempt(st: &Arc<State>, job: &CollectionJob, checks: &[Value],
             r
         }).collect()
     };
+    // M5 external checks: ForgeProbe verdicts, no SSH. Fixture sample
+    // in the request wins; otherwise one live fetch per attempt.
+    let external_samples: Map<String, Value> = {
+        let injected = inject_external_samples(st, &job.pack, &job.body);
+        injected.get("samples").and_then(|v| v.as_object()).cloned().unwrap_or_default()
+    };
+    let has_catalogue = checks.iter().any(|c| c["kind"].as_str() != Some("external")
+        && selectors.get(c["name"].as_str().unwrap_or(""))
+            .and_then(|sel| sel.get("applicable")).and_then(|v| v.as_bool()) != Some(false));
     if cancel_requested(st, &job.run_id) {
         return (unknown_all(checks, "collection cancelled"), Some(CollectError::Cancelled));
     }
-    // Circuit breaker: open = no ssh attempt at all.
-    if let Some(b) = breaker_for(st, &job.device.credential_ref) {
-        if b.state == "open" {
-            return (unknown_all(checks, &CollectError::CircuitOpen.message()),
-                    Some(CollectError::CircuitOpen));
+    // SSH preconditions apply only to catalogue checks; external
+    // verdicts are still consumed when the device pin is missing.
+    let mut precheck_fatal: Option<CollectError> = None;
+    if has_catalogue {
+        if let Some(b) = breaker_for(st, &job.device.credential_ref) {
+            if b.state == "open" {
+                precheck_fatal = Some(CollectError::CircuitOpen);
+            }
+        }
+        if precheck_fatal.is_none()
+            && (job.device.host_key_status != "enrolled" || job.device.host_key_fingerprint.is_none())
+        {
+            // Scheduled/adapter actors never enroll: missing pin = UNKNOWN.
+            precheck_fatal = Some(CollectError::HostKeyNotEnrolled);
         }
     }
-    if job.device.host_key_status != "enrolled" || job.device.host_key_fingerprint.is_none() {
-        return (unknown_all(checks, &CollectError::HostKeyNotEnrolled.message()),
-                Some(CollectError::HostKeyNotEnrolled));
-    }
-    let cred = match resolve_credential(&job.device.credential_ref) {
-        Ok(c) => c,
-        Err(e) => {
-            let e = CollectError::Credential(e);
-            return (unknown_all(checks, &e.message()), Some(e));
+    let cred = if has_catalogue && precheck_fatal.is_none() {
+        match resolve_credential(&job.device.credential_ref) {
+            Ok(c) => Some(c),
+            Err(e) => {
+                precheck_fatal = Some(CollectError::Credential(e));
+                None
+            }
         }
-    };
+    } else { None };
     let cfg = SshConfig::from_env(&job.device.host, job.device.port, job.cmd_timeout);
     let run_id = job.run_id.clone();
     let st_cancel = Arc::clone(st);
@@ -1281,8 +1521,23 @@ fn collect_attempt(st: &Arc<State>, job: &CollectionJob, checks: &[Value],
     let mut results = Vec::new();
     let mut fatal: Option<CollectError> = None;
     let mut any_success = false;
+    if let Some(e) = precheck_fatal {
+        fatal = Some(e);
+    }
     for check in checks {
         let name = check["name"].as_str().unwrap_or("").to_string();
+        if check["kind"].as_str() == Some("external") {
+            if let Some(sel) = selectors.get(&name) {
+                if sel.get("applicable").and_then(|v| v.as_bool()) == Some(false) {
+                    results.push(evaluate_check(check, values, None, None, Some(sel), now()));
+                    continue;
+                }
+            }
+            let sample = external_samples.get(&name).and_then(|v| v.as_str());
+            results.push(evaluate_check(check, values, sample, None,
+                                        selectors.get(&name), now()));
+            continue;
+        }
         if let Some(e) = &fatal {
             if selectors.contains_key(&name) {
                 results.push(evaluate_check(check, values, None, None, selectors.get(&name), now()));
@@ -1345,7 +1600,7 @@ fn collect_attempt(st: &Arc<State>, job: &CollectionJob, checks: &[Value],
               &format!("{} device={} catalogue_id={} command={} session_setup={}",
                        job.run_id, job.device.name, cat_id, command,
                        session_setup.unwrap_or("none")));
-        match collect_command_with_setup(&cfg, &cred,
+        match collect_command_with_setup(&cfg, cred.as_ref().unwrap(),
                               job.device.host_key_fingerprint.as_deref(),
                               session_setup, &command, &cancel) {
             Ok(output) => {
@@ -1387,6 +1642,709 @@ fn resolve_check_params(check: &Value, values: &Map<String, Value>) -> Result<Ma
         }
     }
     Ok(out)
+}
+
+// ---------------- M5 helpers: schedules, ForgeProbe, soak, retention, backup ----
+fn get_setting(st: &State, key: &str) -> Option<String> {
+    let db = st.db.lock().unwrap();
+    db.query_row("SELECT value FROM settings WHERE key=?1", params![key],
+        |r| r.get::<_, String>(0)).ok().filter(|v| !v.is_empty())
+}
+fn set_setting(st: &State, key: &str, value: &str) {
+    let db = st.db.lock().unwrap();
+    let _ = db.execute("INSERT INTO settings(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=?2",
+        params![key, value]);
+}
+fn schedule_row_to_json(r: &rusqlite::Row) -> rusqlite::Result<Value> {
+    let parse = |i: usize| -> Value {
+        serde_json::from_str(&r.get::<_, String>(i).unwrap_or_default()).unwrap_or(json!([]))
+    };
+    Ok(json!({"id": r.get::<_, String>(0)?, "name": r.get::<_, String>(1)?,
+        "pack_id": r.get::<_, String>(2)?, "device_id": r.get::<_, String>(3)?,
+        "interval_secs": r.get::<_, i64>(4)?, "jitter_secs": r.get::<_, i64>(5)?,
+        "enabled": r.get::<_, i64>(6)? == 1,
+        "maintenance_windows": parse(7), "intent": parse(8),
+        "configured_services": parse(9),
+        "next_run": r.get::<_, i64>(10)?, "last_run": r.get::<_, Option<i64>>(11)?,
+        "last_status": r.get::<_, Option<String>>(12)?,
+        "created": r.get::<_, i64>(13)?, "updated": r.get::<_, i64>(14)?,
+        "actor": r.get::<_, String>(15)?,
+        "scheduled_actor": m5::scheduled_actor(&r.get::<_, String>(0)?),
+        "boundary": "records, not alerts; ForgeProbe owns notification"}))
+}
+const SCHEDULE_COLS: &str = "id,name,pack_id,device_id,interval_secs,jitter_secs,enabled,maintenance_json,intent_json,configured_services_json,next_run,last_run,last_status,created,updated,actor";
+fn load_schedule(st: &State, id: &str) -> Option<Value> {
+    let db = st.db.lock().unwrap();
+    db.query_row(&format!("SELECT {SCHEDULE_COLS} FROM schedules WHERE id=?1"),
+        params![id], schedule_row_to_json).ok()
+}
+fn list_schedules(st: &State) -> Vec<Value> {
+    let db = st.db.lock().unwrap();
+    let mut stmt = db.prepare(&format!("SELECT {SCHEDULE_COLS} FROM schedules ORDER BY created")).unwrap();
+    stmt.query_map([], schedule_row_to_json).unwrap().filter_map(|r| r.ok()).collect()
+}
+fn schedule_records(st: &State, schedule_id: &str) -> Vec<Value> {
+    let db = st.db.lock().unwrap();
+    let mut stmt = db.prepare(
+        "SELECT id,ts,status,run_id,overall,reason,actor FROM schedule_records WHERE schedule_id=?1 ORDER BY id DESC LIMIT 100").unwrap();
+    stmt.query_map(params![schedule_id], |r| Ok(json!({"id": r.get::<_, i64>(0)?,
+        "ts": r.get::<_, i64>(1)?, "status": r.get::<_, String>(2)?,
+        "run_id": r.get::<_, Option<String>>(3)?, "overall": r.get::<_, Option<String>>(4)?,
+        "reason": r.get::<_, String>(5)?, "actor": r.get::<_, String>(6)?})))
+        .unwrap().filter_map(|r| r.ok()).collect()
+}
+fn record_schedule(st: &State, schedule_id: &str, ts: i64, status: &str,
+                   run_id: Option<&str>, overall: Option<&str>, reason: &str) -> Value {
+    let actor = m5::scheduled_actor(schedule_id);
+    {
+        let db = st.db.lock().unwrap();
+        let _ = db.execute("INSERT INTO schedule_records(schedule_id,ts,status,run_id,overall,reason,actor) VALUES(?1,?2,?3,?4,?5,?6,?7)",
+            params![schedule_id, ts, status, run_id, overall, redact(reason), actor]);
+        let _ = db.execute("UPDATE schedules SET last_status=?1,updated=?2 WHERE id=?3",
+            params![status, ts, schedule_id]);
+    }
+    audit(st, &actor, &format!("schedule-{status}"),
+          &format!("{schedule_id} run={} overall={} {reason}",
+                   run_id.unwrap_or("-"), overall.unwrap_or("-")));
+    json!({"schedule_id": schedule_id, "ts": ts, "status": status,
+           "run_id": run_id, "overall": overall, "reason": reason, "actor": actor,
+           "boundary": "record, not alert; ForgeProbe owns notification"})
+}
+fn create_schedule(st: &State, user: &User, body_v: &Value, existing_id: Option<&str>) -> Resp {
+    // Pack/device must exist; intent validated against pack schema.
+    let pack_id = body_v.get("pack_id").and_then(|v| v.as_str()).unwrap_or("");
+    let device_id = body_v.get("device_id").and_then(|v| v.as_str()).unwrap_or("");
+    let pack_doc = {
+        let db = st.db.lock().unwrap();
+        db.query_row("SELECT doc FROM packs WHERE id=?1", params![pack_id],
+            |r| r.get::<_, String>(0)).ok()
+    };
+    let pack_doc = match pack_doc { Some(d) => d, None => return err(404, "pack not found") };
+    let device = match load_device(st, device_id) {
+        Some(d) => d, None => return err(404, "device not found"),
+    };
+    let pack: Value = serde_json::from_str(&pack_doc).unwrap();
+    if pack["vendor"].as_str() != Some(device.vendor.as_str()) {
+        return err(400, "pack vendor does not match device vendor");
+    }
+    if let Err(e) = resolve_intent(&pack, body_v.get("intent").unwrap_or(&json!({}))) {
+        return err(400, &e);
+    }
+    // Rate budget: summed enabled rate for this device (excluding self).
+    let existing_rate: f64 = list_schedules(st).iter()
+        .filter(|x| x["device_id"].as_str() == Some(device_id)
+            && x["enabled"].as_bool() == Some(true)
+            && Some(x["id"].as_str().unwrap_or("")) != existing_id)
+        .map(|x| 3600.0 / x["interval_secs"].as_i64().unwrap_or(3600).max(1) as f64)
+        .sum();
+    let norm = match m5::validate_schedule(body_v, st.schedule_min_interval_secs,
+                                           st.schedule_rate_budget_per_hour, existing_rate) {
+        Ok(n) => n, Err(e) => return err(400, &e),
+    };
+    let ts = now();
+    let id = existing_id.map(|s| s.to_string()).unwrap_or_else(||
+        format!("sched-{}", &sha256_hex(&format!("{}|{}|{}|{ts}", norm["name"].as_str().unwrap_or(""), pack_id, device_id))[..12]));
+    let first_due = body_v.get("first_run_at").and_then(|v| v.as_i64())
+        .unwrap_or(ts + norm["interval_secs"].as_i64().unwrap_or(300));
+    let db = st.db.lock().unwrap();
+    let res = if existing_id.is_some() {
+        db.execute("UPDATE schedules SET name=?1,pack_id=?2,device_id=?3,interval_secs=?4,jitter_secs=?5,enabled=?6,maintenance_json=?7,intent_json=?8,configured_services_json=?9,updated=?10,actor=?11 WHERE id=?12",
+            params![norm["name"].as_str().unwrap(), pack_id, device_id,
+                    norm["interval_secs"].as_i64().unwrap(), norm["jitter_secs"].as_i64().unwrap(),
+                    norm["enabled"].as_bool().unwrap() as i64,
+                    canonical(&norm["maintenance_windows"]), canonical(&norm["intent"]),
+                    canonical(&norm["configured_services"]), ts, user.name, id])
+    } else {
+        db.execute("INSERT INTO schedules(id,name,pack_id,device_id,interval_secs,jitter_secs,enabled,maintenance_json,intent_json,configured_services_json,next_run,last_run,last_status,created,updated,actor) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,NULL,NULL,?12,?12,?13)",
+            params![id, norm["name"].as_str().unwrap(), pack_id, device_id,
+                    norm["interval_secs"].as_i64().unwrap(), norm["jitter_secs"].as_i64().unwrap(),
+                    norm["enabled"].as_bool().unwrap() as i64,
+                    canonical(&norm["maintenance_windows"]), canonical(&norm["intent"]),
+                    canonical(&norm["configured_services"]), first_due, ts, user.name])
+    };
+    drop(db);
+    match res {
+        Ok(_) => {
+            audit(st, &user.name, if existing_id.is_some() { "schedule-update" } else { "schedule-create" },
+                  &format!("{id} pack={pack_id} device={device_id} interval={} enabled={}",
+                           norm["interval_secs"], norm["enabled"]));
+            let mut v = load_schedule(st, &id).unwrap();
+            v["rate_per_hour"] = norm["rate_per_hour"].clone();
+            jresp(if existing_id.is_some() { 200 } else { 201 }, v)
+        }
+        Err(e) => err(409, &e.to_string()),
+    }
+}
+/// Run one schedule slot as the scheduled actor. Maintenance
+/// suppression and rate budget produce records with no run; a
+/// missing/mismatched host-key pin produces an UNKNOWN run record
+/// (collection refuses pre-auth) — scheduled runs never enroll keys.
+fn run_schedule_slot(st: &Arc<State>, sched: &Value, due: i64, at: i64, force: bool) -> Value {
+    let id = sched["id"].as_str().unwrap_or("").to_string();
+    if !force {
+        if let Some(w) = m5::in_maintenance(&sched["maintenance_windows"], at) {
+            return record_schedule(st, &id, at, "suppressed", None, None,
+                &format!("maintenance window {}..{} {}: suppressed, no run, no alert",
+                         w["start"], w["end"], w["reason"].as_str().unwrap_or("")));
+        }
+        // Runtime rate budget: actual runs for this device in last hour.
+        let device_id = sched["device_id"].as_str().unwrap_or("");
+        let recent: i64 = {
+            let db = st.db.lock().unwrap();
+            db.query_row("SELECT COUNT(*) FROM schedule_records r JOIN schedules s ON s.id=r.schedule_id WHERE s.device_id=?1 AND r.status='ran' AND r.ts>?2",
+                params![device_id, at - 3600], |r| r.get(0)).unwrap_or(0)
+        };
+        if recent >= st.schedule_rate_budget_per_hour {
+            return record_schedule(st, &id, at, "rate_limited", None, None,
+                &format!("rate budget {}/hour/device reached ({recent} runs in last hour): no run",
+                         st.schedule_rate_budget_per_hour));
+        }
+    }
+    let actor = User { name: m5::scheduled_actor(&id), role: "scheduled".into(),
+                       token_hash: String::new(), revoked: false };
+    let body = json!({"device_id": sched["device_id"], "pack_id": sched["pack_id"],
+        "stage": "health", "intent": sched["intent"],
+        "configured_services": sched["configured_services"],
+        "correlation": format!("schedule:{id}"),
+        "idempotency_key": format!("sched-{id}-{due}"), "wait": true});
+    let (status, _ctype, text) = create_collection_run(st, &actor, &body);
+    let doc: Value = serde_json::from_str(&text).unwrap_or(json!({}));
+    if status >= 400 {
+        return record_schedule(st, &id, at, "unknown", None, Some("UNKNOWN"),
+            &format!("scheduled collection refused HTTP {status}: {}",
+                     doc["error"].as_str().unwrap_or("")));
+    }
+    let overall = doc["overall"].as_str().unwrap_or("UNKNOWN").to_string();
+    let run_id = doc["id"].as_str().unwrap_or("").to_string();
+    let reason = if overall == "UNKNOWN" {
+        format!("scheduled deep check UNKNOWN ({}); host keys are never enrolled by scheduled runs",
+                doc["collection_error"]["message"].as_str().unwrap_or("see run evidence"))
+    } else {
+        "scheduled deep check record (not an alert)".to_string()
+    };
+    record_schedule(st, &id, at, "ran", Some(&run_id), Some(&overall), &reason)
+}
+fn run_schedule_now(st: &Arc<State>, id: &str, at: i64, force: bool, _requested_by: &str)
+    -> Result<Value, String>
+{
+    let sched = load_schedule(st, id).ok_or("schedule not found")?;
+    Ok(run_schedule_slot(st, &sched, at, at, force))
+}
+/// Testable scheduler tick: claim each due enabled schedule
+/// (advance next_run with jitter first, so concurrent ticks cannot
+/// double-run), then run/suppress/rate-limit it with a record.
+fn scheduler_tick(st: &Arc<State>, at: i64, _actor: &str) -> Vec<Value> {
+    let due: Vec<Value> = list_schedules(st).into_iter()
+        .filter(|x| x["enabled"].as_bool() == Some(true)
+            && x["next_run"].as_i64().map(|n| n <= at).unwrap_or(false))
+        .collect();
+    let mut records = Vec::new();
+    for sched in due {
+        let id = sched["id"].as_str().unwrap_or("").to_string();
+        let due_at = sched["next_run"].as_i64().unwrap_or(at);
+        let next = m5::next_run_after(&id, due_at.max(at - sched["interval_secs"].as_i64().unwrap_or(300)),
+            sched["interval_secs"].as_i64().unwrap_or(300),
+            sched["jitter_secs"].as_i64().unwrap_or(0));
+        let claimed = {
+            let db = st.db.lock().unwrap();
+            db.execute("UPDATE schedules SET next_run=?1,last_run=?2 WHERE id=?3 AND next_run=?4 AND enabled=1",
+                params![next.max(at + 1), at, id, due_at]).unwrap_or(0)
+        };
+        if claimed == 0 {
+            continue; // another tick claimed this slot
+        }
+        records.push(run_schedule_slot(st, &sched, due_at, at, false));
+    }
+    records
+}
+
+// ---------------- ForgeProbe client ----------------
+fn forgeprobe_config(st: &State) -> Value {
+    let base = std::env::var("FORGEWITNESS_FORGEPROBE_URL").ok().filter(|v| !v.is_empty())
+        .or_else(|| get_setting(st, "forgeprobe_base_url")).unwrap_or_default();
+    let tref = std::env::var("FORGEWITNESS_FORGEPROBE_TOKEN_REF").ok().filter(|v| !v.is_empty())
+        .or_else(|| get_setting(st, "forgeprobe_token_ref")).unwrap_or_default();
+    json!({"base_url": base, "token_ref": tref,
+           "configured": !base.is_empty(),
+           "token_ref_set": !tref.is_empty(),
+           "api": "GET /api/checks (ForgeProbe items[]: kind icmp|dns|http|tcp, last_status OK|PROBLEM|UNKNOWN)",
+           "boundary": "ForgeProbe owns ping/DNS/HTTP/port tests and notification; ForgeWitness consumes verdicts, down = UNKNOWN",
+           "tier": "mock ForgeProbe proven; no real ForgeProbe verified"})
+}
+fn forgeprobe_fetch_checks(st: &State) -> Result<Vec<Value>, String> {
+    let cfg = forgeprobe_config(st);
+    let base = cfg["base_url"].as_str().unwrap_or("").trim_end_matches('/').to_string();
+    if base.is_empty() {
+        return Err("forgeprobe not configured".into());
+    }
+    m5::validate_forgeprobe_config(&base, cfg["token_ref"].as_str().unwrap_or(""))?;
+    let rest = base.strip_prefix("http://").ok_or("forgeprobe base_url must be http://")?;
+    let hostport = rest.split('/').next().unwrap_or("").to_string();
+    let token = match cfg["token_ref"].as_str().unwrap_or("").strip_prefix("env:") {
+        Some(name) if !name.is_empty() => std::env::var(name)
+            .map_err(|_| format!("forgeprobe token env var {name} not set"))?,
+        _ => String::new(),
+    };
+    use std::io::{Read as _, Write as _};
+    let addr: std::net::SocketAddr = {
+        use std::net::ToSocketAddrs as _;
+        hostport.to_socket_addrs().map_err(|e| format!("forgeprobe resolve {hostport}: {e}"))?
+            .next().ok_or("forgeprobe resolve: no address")?
+    };
+    let mut stream = std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_secs(3))
+        .map_err(|e| format!("forgeprobe unreachable at {hostport}: {e}"))?;
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(3)));
+    let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(3)));
+    let auth = if token.is_empty() { String::new() }
+               else { format!("Authorization: Bearer {token}\r\n") };
+    let req = format!("GET /api/checks?limit=500 HTTP/1.1\r\nHost: {hostport}\r\nAccept: application/json\r\n{auth}Connection: close\r\n\r\n");
+    stream.write_all(req.as_bytes()).map_err(|e| format!("forgeprobe write: {e}"))?;
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).map_err(|e| format!("forgeprobe read: {e}"))?;
+    let text = String::from_utf8_lossy(&raw).to_string();
+    let (head, body) = text.split_once("\r\n\r\n").ok_or("forgeprobe response malformed")?;
+    let status: u16 = head.lines().next().and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|c| c.parse().ok()).unwrap_or(0);
+    if status != 200 {
+        return Err(format!("forgeprobe HTTP {status}"));
+    }
+    let decoded = if head.to_lowercase().contains("transfer-encoding: chunked") {
+        let mut out = String::new();
+        let mut rest = body;
+        loop {
+            let Some((size_line, after)) = rest.split_once("\r\n") else { break };
+            let Ok(size) = usize::from_str_radix(size_line.trim(), 16) else { break };
+            if size == 0 || after.len() < size { break; }
+            out.push_str(&after[..size]);
+            rest = after[size..].strip_prefix("\r\n").unwrap_or(&after[size..]);
+        }
+        out
+    } else { body.to_string() };
+    let v: Value = serde_json::from_str(&decoded)
+        .map_err(|e| format!("forgeprobe bad json: {e}"))?;
+    if let Some(items) = v["items"].as_array() {
+        return Ok(items.clone());
+    }
+    if let Some(items) = v["checks"].as_array() {
+        return Ok(items.clone());
+    }
+    if let Some(items) = v.as_array() {
+        return Ok(items.clone());
+    }
+    Err("forgeprobe /api/checks: no items[]".into())
+}
+fn fetch_probe_verdict(st: &State, spec: &Value) -> (String, String, Value) {
+    match forgeprobe_fetch_checks(st) {
+        Ok(items) => m5::probe_verdict(m5::match_probe_check(&items, spec), now()),
+        Err(e) => ("UNKNOWN".into(), format!("forgeprobe down/unconfigured: {e}"),
+                   json!({"source": "forgeprobe", "found": false, "error": redact(&e)})),
+    }
+}
+/// Inject ForgeProbe verdict samples for external checks that have
+/// no fixture sample. One fetch per run; down = UNKNOWN samples.
+fn inject_external_samples(st: &State, pack: &Value, body_v: &Value) -> Value {
+    let external: Vec<Value> = pack["checks"].as_array().cloned().unwrap_or_default()
+        .into_iter().filter(|c| c["kind"].as_str() == Some("external")).collect();
+    if external.is_empty() {
+        return body_v.clone();
+    }
+    let mut out = body_v.clone();
+    let mut samples = out.get("samples").and_then(|v| v.as_object()).cloned().unwrap_or_default();
+    let missing: Vec<&Value> = external.iter()
+        .filter(|c| !samples.contains_key(c["name"].as_str().unwrap_or(""))).collect();
+    if missing.is_empty() {
+        return out;
+    }
+    match forgeprobe_fetch_checks(st) {
+        Ok(items) => {
+            for c in missing {
+                let spec = c.get("external").cloned().unwrap_or(json!({}));
+                let (verdict, reason, actual) =
+                    m5::probe_verdict(m5::match_probe_check(&items, &spec), now());
+                samples.insert(c["name"].as_str().unwrap_or("").into(),
+                               json!(m5::external_sample(&verdict, &reason, &actual)));
+            }
+        }
+        Err(e) => {
+            for c in missing {
+                let actual = json!({"source": "forgeprobe", "found": false,
+                                    "error": redact(&e)});
+                samples.insert(c["name"].as_str().unwrap_or("").into(),
+                    json!(m5::external_sample("UNKNOWN",
+                        &format!("forgeprobe down/unconfigured: {e}"), &actual)));
+            }
+        }
+    }
+    out["samples"] = Value::Object(samples);
+    out
+}
+
+// ---------------- Upgrade soak ----------------
+fn load_soak(st: &State, id: &str) -> Option<Value> {
+    let db = st.db.lock().unwrap();
+    db.query_row("SELECT id,run_id,status,verdict,config_json,reruns_json,created,updated,actor FROM soaks WHERE id=?1",
+        params![id], |r| Ok(json!({"id": r.get::<_, String>(0)?, "run_id": r.get::<_, String>(1)?,
+            "status": r.get::<_, String>(2)?, "verdict": r.get::<_, String>(3)?,
+            "config": serde_json::from_str::<Value>(&r.get::<_, String>(4)?).unwrap_or(json!({})),
+            "reruns": serde_json::from_str::<Value>(&r.get::<_, String>(5)?).unwrap_or(json!([])),
+            "created": r.get::<_, i64>(6)?, "updated": r.get::<_, i64>(7)?,
+            "actor": r.get::<_, String>(8)?,
+            "verified": r.get::<_, String>(3)? == "PASS" && r.get::<_, String>(2)? == "COMPLETED",
+            "rollback_offered": matches!(r.get::<_, String>(3)?.as_str(), "FAIL" | "UNKNOWN"),
+            "auto_rollback": false}))).ok()
+}
+fn start_soak(st: &Arc<State>, user: &User, run_id: &str, body_v: &Value) -> Resp {
+    let doc = match load_run(st, run_id) {
+        Some(d) => d, None => return err(404, "run not found"),
+    };
+    if doc["stage"].as_str() != Some("post") {
+        return err(400, "soak applies to a post-check run (stage=post)");
+    }
+    let overall = doc["overall"].as_str().unwrap_or("UNKNOWN");
+    if !matches!(overall, "PASS" | "PASS_WITH_WARNINGS") {
+        return err(409, &format!("post overall {overall}: soak cannot verify a failed/unknown post-check; rollback offered only"));
+    }
+    if let Some(existing) = doc.get("soak").filter(|v| !v.is_null()) {
+        if existing["status"].as_str() == Some("RUNNING") {
+            return jresp(200, json!({"run_id": run_id, "soak": existing,
+                "note": "soak already running"}));
+        }
+    }
+    let cfg = match m5::validate_soak(body_v) {
+        Ok(c) => c, Err(e) => return err(400, &e),
+    };
+    let soak_id = format!("soak-{}", &sha256_hex(&format!("{run_id}|{}", now()))[..16]);
+    {
+        let db = st.db.lock().unwrap();
+        let _ = db.execute("INSERT INTO soaks(id,run_id,status,verdict,config_json,reruns_json,created,updated,actor) VALUES(?1,?2,'RUNNING','UNKNOWN',?3,'[]',?4,?4,?5)",
+            params![soak_id, run_id, canonical(&cfg), now(), user.name]);
+    }
+    // Mark run not-Verified until soak PASS.
+    update_run_soak(st, run_id, &json!({"id": soak_id, "status": "RUNNING",
+        "verdict": "UNKNOWN", "config": cfg, "reruns": [],
+        "note": "Verified only after soak PASS"}), false);
+    audit(st, &user.name, "soak-start",
+          &format!("{run_id} soak={soak_id} duration={} interval={}",
+                   cfg["duration_secs"], cfg["interval_secs"]));
+    let st2 = Arc::clone(st);
+    let (uid, uname, urole) = (run_id.to_string(), user.name.clone(), user.role.clone());
+    let body = body_v.clone();
+    let sid = soak_id.clone();
+    std::thread::spawn(move || execute_soak(&st2, &uid, &sid, &uname, &urole, &body));
+    if body_v.get("wait").and_then(|v| v.as_bool()) == Some(true) {
+        let deadline = std::time::Instant::now()
+            + std::time::Duration::from_secs(cfg["duration_secs"].as_u64().unwrap_or(1800) + 120);
+        loop {
+            if let Some(v) = load_soak(st, &soak_id) {
+                if v["status"].as_str() == Some("COMPLETED") {
+                    let run = load_run(st, run_id).unwrap_or(json!({}));
+                    return jresp(200, json!({"run_id": run_id, "soak": v,
+                        "verified": run.get("verified").cloned().unwrap_or(json!(false)),
+                        "overall": run["overall"]}));
+                }
+            }
+            if std::time::Instant::now() > deadline {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+    jresp(202, json!({"run_id": run_id, "soak_id": soak_id, "status": "RUNNING",
+        "config": cfg, "verified": false,
+        "note": "Verified only after soak PASS; FAIL/UNKNOWN blocks, rollback offered only"}))
+}
+fn update_run_soak(st: &State, run_id: &str, soak: &Value, verified: bool) {
+    if let Some(mut doc) = load_run(st, run_id) {
+        doc["soak"] = soak.clone();
+        doc["verified"] = json!(verified);
+        let status = doc["status"].as_str().unwrap_or("COMPLETED").to_string();
+        let overall = doc["overall"].as_str().unwrap_or("UNKNOWN").to_string();
+        update_run_doc(st, run_id, &doc, &status, &overall);
+    }
+}
+fn execute_soak(st: &Arc<State>, run_id: &str, soak_id: &str,
+                actor_name: &str, actor_role: &str, body_v: &Value) {
+    let doc = match load_run(st, run_id) { Some(d) => d, None => return };
+    let cfg = m5::validate_soak(body_v).unwrap_or(json!({}));
+    let duration = cfg["duration_secs"].as_i64().unwrap_or(1800);
+    let interval = cfg["interval_secs"].as_i64().unwrap_or(300).max(1);
+    let planned = cfg["planned_reruns"].as_i64().unwrap_or(1);
+    let baseline: Vec<Value> = doc["results"].as_array().cloned().unwrap_or_default();
+    let baseline_samples = pre_samples_for(st, run_id);
+    // Volatility map from the pack.
+    let mut volatility = std::collections::BTreeMap::new();
+    {
+        let pack_id = doc["pack_id"].as_str().unwrap_or("");
+        let db = st.db.lock().unwrap();
+        if let Ok(pack_doc) = db.query_row("SELECT doc FROM packs WHERE id=?1",
+            params![pack_id], |r| r.get::<_, String>(0)) {
+            let pack: Value = serde_json::from_str(&pack_doc).unwrap_or(json!({}));
+            for c in pack["checks"].as_array().cloned().unwrap_or_default() {
+                volatility.insert(c["name"].as_str().unwrap_or("").into(),
+                    c["volatility"].as_str().unwrap_or("state").into());
+            }
+        }
+    }
+    let samples_sequence: Vec<Value> = body_v.get("samples_sequence")
+        .and_then(|v| v.as_array()).cloned().unwrap_or_default();
+    let is_collection = doc["kind"].as_str() == Some("collection");
+    let mut reruns: Vec<Value> = Vec::new();
+    let mut final_verdict = "PASS".to_string();
+    for i in 1..=planned {
+        // Sleep one interval per re-run (short intervals in tests).
+        let sleep_secs = interval.min(duration);
+        std::thread::sleep(std::time::Duration::from_secs(sleep_secs as u64));
+        let (rerun_results, rerun_samples, rerun_run_id, rerun_overall) =
+            if is_collection {
+                // Real re-collection vs the same device/pack, compare
+                // baseline = post run. Soak config stripped (no recursion).
+                let mut req = doc.get("request").cloned().unwrap_or(json!({}));
+                if let Some(o) = req.as_object_mut() {
+                    o.remove("soak");
+                    o.remove("wait");
+                }
+                req["stage"] = json!("health");
+                req["pre_run_id"] = json!(run_id);
+                req["correlation"] = json!(format!("soak:{soak_id}"));
+                req["idempotency_key"] = json!(format!("{soak_id}-rerun-{i}"));
+                req["wait"] = json!(true);
+                let actor = User { name: actor_name.into(), role: actor_role.into(),
+                                   token_hash: String::new(), revoked: false };
+                let (status, _c, text) = create_collection_run(st, &actor, &req);
+                let child: Value = serde_json::from_str(&text).unwrap_or(json!({}));
+                if status >= 400 {
+                    (vec![json!({"name": "*", "verdict": "UNKNOWN",
+                                 "actual": {"error": child["error"]}})],
+                     Default::default(), None, "UNKNOWN".to_string())
+                } else {
+                    let cid = child["id"].as_str().unwrap_or("").to_string();
+                    (child["results"].as_array().cloned().unwrap_or_default(),
+                     pre_samples_for(st, &cid), Some(cid),
+                     child["overall"].as_str().unwrap_or("UNKNOWN").to_string())
+                }
+            } else {
+                // Fixture soak: samples_sequence[i-1] is the re-run
+                // sample map (labelled fixture; no device contact).
+                let samples = samples_sequence.get((i - 1) as usize)
+                    .cloned().unwrap_or(json!({}));
+                let pack_id = doc["pack_id"].as_str().unwrap_or("");
+                let pack: Value = {
+                    let db = st.db.lock().unwrap();
+                    db.query_row("SELECT doc FROM packs WHERE id=?1", params![pack_id],
+                        |r| r.get::<_, String>(0)).ok()
+                        .and_then(|d| serde_json::from_str(&d).ok()).unwrap_or(json!({}))
+                };
+                let values: Map<String, Value> = doc["intent"]["values"]
+                    .as_object().cloned().unwrap_or_default();
+                let mut rbody = json!({"stage": "health", "samples": samples});
+                rbody = inject_external_samples(st, &pack, &rbody);
+                let results = run_checks(&pack, &values, &rbody);
+                let overall = overall_verdict(&results);
+                let sample_map: std::collections::BTreeMap<String, String> =
+                    samples.as_object().cloned().unwrap_or_default().iter()
+                        .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+                        .collect();
+                (results.iter().map(|r| json!({"name": r.name, "kind": r.kind,
+                    "verdict": r.verdict, "on_fail": r.on_fail, "actual": r.actual,
+                    "reason": r.reason})).collect(),
+                 sample_map, None, overall)
+            };
+        let (delta_verdict, deltas) = m5::soak_delta(&baseline, &rerun_results,
+            &volatility, &baseline_samples, &rerun_samples);
+        reruns.push(json!({"rerun": i, "ts": now(), "run_id": rerun_run_id,
+            "overall": rerun_overall, "delta_verdict": delta_verdict,
+            "deltas": deltas,
+            "tier": if is_collection { "fake-ssh collection re-run" } else { "fixture samples_sequence" }}));
+        if delta_verdict == "FAIL" {
+            final_verdict = "FAIL".into();
+            break; // flap/error/crash proven; stop early
+        }
+        if delta_verdict == "UNKNOWN" {
+            final_verdict = "UNKNOWN".into();
+        }
+        // Persist progress.
+        persist_soak(st, soak_id, run_id, "RUNNING", &final_verdict, &cfg, &reruns);
+    }
+    persist_soak(st, soak_id, run_id, "COMPLETED", &final_verdict, &cfg, &reruns);
+    audit(st, actor_name, "soak-complete",
+          &format!("{run_id} soak={soak_id} verdict={final_verdict} verified={} rollback_offered={}",
+                   final_verdict == "PASS", final_verdict != "PASS"));
+}
+fn persist_soak(st: &State, soak_id: &str, run_id: &str, status: &str,
+                verdict: &str, cfg: &Value, reruns: &[Value]) {
+    {
+        let db = st.db.lock().unwrap();
+        let _ = db.execute("UPDATE soaks SET status=?1,verdict=?2,reruns_json=?3,updated=?4 WHERE id=?5",
+            params![status, verdict, canonical(&json!(reruns)), now(), soak_id]);
+    }
+    update_run_soak(st, run_id, &json!({"id": soak_id, "status": status,
+        "verdict": verdict, "config": cfg, "reruns": reruns,
+        "rollback_offered": verdict != "PASS" && status == "COMPLETED",
+        "auto_rollback": false,
+        "note": "Verified only after soak PASS"}),
+        status == "COMPLETED" && verdict == "PASS");
+}
+
+// ---------------- Retention purge + backup/restore ----------------
+fn retention_purge(st: &State, actor: &str, raw_days: f64, parsed_days: f64,
+                   verdict_days: f64, dry_run: bool) -> Value {
+    let (raw_cut, parsed_cut, verdict_cut) =
+        m5::retention_cutoffs(now(), raw_days, parsed_days, verdict_days);
+    let db = st.db.lock().unwrap();
+    let count = |sql: &str, cut: i64| -> i64 {
+        db.query_row(sql, params![cut], |r| r.get(0)).unwrap_or(0)
+    };
+    let raw_n = count("SELECT COUNT(*) FROM evidence WHERE created<=?1 AND redacted_enc<>''", raw_cut);
+    let parsed_n = count("SELECT COUNT(*) FROM evidence WHERE created<=?1 AND parsed<>'null'", parsed_cut);
+    let snap_n = count("SELECT COUNT(*) FROM snapshots WHERE created<=?1", parsed_cut);
+    let verdict_n = count("SELECT COUNT(*) FROM runs WHERE created<=?1", verdict_cut);
+    if !dry_run {
+        // Raw tier: scrub encrypted raw; parsed tier: scrub parsed +
+        // snapshots; verdict tier: delete runs + their evidence.
+        // Audit is retained (policy), schedule records follow verdicts.
+        let _ = db.execute("UPDATE evidence SET redacted_enc='' WHERE created<=?1", params![raw_cut]);
+        let _ = db.execute("UPDATE evidence SET parsed='null' WHERE created<=?1", params![parsed_cut]);
+        let _ = db.execute("DELETE FROM snapshots WHERE created<=?1", params![parsed_cut]);
+        let _ = db.execute("DELETE FROM evidence WHERE run_id IN (SELECT id FROM runs WHERE created<=?1)", params![verdict_cut]);
+        let _ = db.execute("DELETE FROM schedule_records WHERE ts<=?1", params![verdict_cut]);
+        let _ = db.execute("DELETE FROM runs WHERE created<=?1", params![verdict_cut]);
+        let _ = db.execute("INSERT INTO settings(key,value) VALUES('last_retention_purge',?1) ON CONFLICT(key) DO UPDATE SET value=?1",
+            params![now().to_string()]);
+    }
+    drop(db);
+    audit(st, actor, "retention-purge",
+          &format!("raw_scrubbed={raw_n} parsed_scrubbed={parsed_n} snapshots_deleted={snap_n} verdict_runs_deleted={verdict_n} days={raw_days}/{parsed_days}/{verdict_days} dry_run={dry_run}"));
+    json!({"raw_scrubbed": raw_n, "parsed_scrubbed": parsed_n,
+           "snapshots_deleted": snap_n, "verdict_runs_deleted": verdict_n,
+           "retention_days": {"raw": raw_days, "parsed": parsed_days, "verdicts": verdict_days},
+           "defaults_days": {"raw": st.retention.0, "parsed": st.retention.1, "verdicts": st.retention.2},
+           "dry_run": dry_run, "audit_retained": true})
+}
+fn maybe_retention_purge(st: &State) {
+    let last: i64 = get_setting(st, "last_retention_purge")
+        .and_then(|v| v.parse().ok()).unwrap_or(0);
+    if last == 0 {
+        set_setting(st, "last_retention_purge", &now().to_string());
+        return;
+    }
+    if now() - last >= 86400 {
+        let _ = retention_purge(st, "scheduled:retention",
+            st.retention.0 as f64, st.retention.1 as f64, st.retention.2 as f64, false);
+    }
+}
+fn backup_db_file(db_path: &Path, out: &Path) -> Result<(), String> {
+    if let Some(parent) = out.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    if out.exists() {
+        std::fs::remove_file(out).map_err(|e| e.to_string())?;
+    }
+    let conn = Connection::open(db_path).map_err(|e| e.to_string())?;
+    let escaped = out.to_string_lossy().replace('\'', "''");
+    conn.execute_batch(&format!("VACUUM INTO '{escaped}'"))
+        .map_err(|e| format!("backup vacuum: {e}"))?;
+    Ok(())
+}
+fn restore_db_file(db_path: &Path, from: &Path, force: bool) -> Result<(), String> {
+    if !from.exists() {
+        return Err(format!("backup file {} not found", from.display()));
+    }
+    // Validate it is a ForgeWitness SQLite DB before replacing.
+    {
+        let conn = Connection::open(from).map_err(|e| e.to_string())?;
+        let ok: String = conn.query_row("PRAGMA integrity_check", [], |r| r.get(0))
+            .map_err(|e| e.to_string())?;
+        if ok != "ok" {
+            return Err(format!("backup integrity_check: {ok}"));
+        }
+        let tables: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('packs','runs','evidence')",
+            [], |r| r.get(0)).map_err(|e| e.to_string())?;
+        if tables < 3 {
+            return Err("backup does not look like a ForgeWitness DB (packs/runs/evidence missing)".into());
+        }
+    }
+    if db_path.exists() && !force {
+        return Err("target DB exists: stop serve and pass --force to replace it".into());
+    }
+    if let Some(parent) = db_path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    // Remove WAL sidecars so stale WAL cannot replay over the restore.
+    for suffix in ["-wal", "-shm"] {
+        let side = PathBuf::from(format!("{}{suffix}", db_path.display()));
+        let _ = std::fs::remove_file(side);
+    }
+    std::fs::copy(from, db_path).map_err(|e| e.to_string())?;
+    Ok(())
+}
+fn apply_backup_config(db_path: &Path, cfg_path: &Path) -> Result<(), String> {
+    let text = std::fs::read_to_string(cfg_path).map_err(|e| e.to_string())?;
+    let cfg: Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+    let conn = Connection::open(db_path).map_err(|e| e.to_string())?;
+    let _ = conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY,value TEXT);");
+    if let Some(settings) = cfg["settings"].as_object() {
+        for (k, v) in settings {
+            if let Some(v) = v.as_str() {
+                let _ = conn.execute(
+                    "INSERT INTO settings(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=?2",
+                    params![k, v]);
+            }
+        }
+    }
+    Ok(())
+}
+fn admin_backup(st: &State, actor: &str, body_v: &Value) -> Result<Value, String> {
+    let backup_dir = std::env::var("FORGEWITNESS_BACKUP_DIR").map(PathBuf::from)
+        .unwrap_or_else(|_| st.db_path.parent().map(|p| p.join("backups"))
+            .unwrap_or_else(|| PathBuf::from("backups")));
+    let name = body_v.get("name").and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| format!("forgewitness-backup-{}", now()));
+    if name.is_empty() || name.len() > 80
+        || !name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        || name.contains("..")
+    {
+        return Err("backup name must be [A-Za-z0-9._-] (file under backup dir only)".into());
+    }
+    std::fs::create_dir_all(&backup_dir).map_err(|e| e.to_string())?;
+    let db_out = backup_dir.join(format!("{name}.db"));
+    // VACUUM INTO from the live connection (consistent snapshot).
+    {
+        let db = st.db.lock().unwrap();
+        if db_out.exists() {
+            std::fs::remove_file(&db_out).map_err(|e| e.to_string())?;
+        }
+        let escaped = db_out.to_string_lossy().replace('\'', "''");
+        db.execute_batch(&format!("VACUUM INTO '{escaped}'"))
+            .map_err(|e| format!("backup vacuum: {e}"))?;
+    }
+    let users: Vec<Value> = load_users(&st.users_path).unwrap_or_default().iter()
+        .map(|u| json!({"name": u.name, "role": u.role, "revoked": u.revoked}))
+        .collect();
+    let mut settings = Map::new();
+    for k in ["forgeprobe_base_url", "forgeprobe_token_ref", "last_retention_purge"] {
+        if let Some(v) = get_setting(st, k) {
+            settings.insert(k.into(), json!(v));
+        }
+    }
+    let config = json!({"version": VERSION, "contract": CONTRACT, "created": now(),
+        "retention_days": {"raw": st.retention.0, "parsed": st.retention.1, "verdicts": st.retention.2},
+        "schedule_min_interval_secs": st.schedule_min_interval_secs,
+        "schedule_rate_budget_per_hour": st.schedule_rate_budget_per_hour,
+        "settings": Value::Object(settings),
+        "forgeprobe": forgeprobe_config(st),
+        "schedules": list_schedules(st),
+        "users": users,
+        "note": "DB backup + config. Token values and evidence key are never in the backup: restore needs the same vault evidence key and the users file (names/roles listed, hashes excluded)"});
+    let cfg_out = backup_dir.join(format!("{name}.config.json"));
+    std::fs::write(&cfg_out, serde_json::to_string_pretty(&config).unwrap())
+        .map_err(|e| e.to_string())?;
+    audit(st, actor, "backup", &format!("{name} db+config"));
+    Ok(json!({"backup_db": db_out.to_string_lossy(), "backup_config": cfg_out.to_string_lossy(),
+              "name": name, "config": config,
+              "restore": "stop serve, then: forgewitness restore --db <db> --from <backup_db> --config <backup_config> --force"}))
 }
 
 const GUI: &str = include_str!("gui.html");

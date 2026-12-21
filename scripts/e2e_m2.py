@@ -94,7 +94,7 @@ def run_mode(port, no_ui, tmp):
             try:
                 s, v = req(port, "GET", "/api/health"); break
             except Exception: time.sleep(0.1)
-        check(f"{port} health 0.4.0 fake-ssh", s == 200 and v["version"] == "0.4.0" and v["tier"] == "fake-ssh", str(v))
+        check(f"{port} health 0.5.0 fake-ssh", s == 200 and v["version"] == "0.5.0" and v["tier"] == "fake-ssh", str(v))
         try:
             with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=5) as r:
                 html = r.read().decode()
@@ -103,7 +103,7 @@ def run_mode(port, no_ui, tmp):
             check(f"{port} gui devices+compare", no_ui and e.code == 404)
         s, v = req(port, "GET", "/api/openapi.json", vw)
         check(f"{port} openapi m2 paths", s == 200 and "/api/devices" in v["paths"]
-              and "/api/collection-runs" in v["paths"] and v["info"]["version"] == "0.4.0")
+              and "/api/collection-runs" in v["paths"] and v["info"]["version"] == "0.5.0")
         # pack publish
         s, v = req(port, "POST", "/api/packs", op, PACK)
         check(f"{port} pack publish", s == 201, str(v))

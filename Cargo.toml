@@ -1,9 +1,9 @@
 [package]
 name = "forgewitness"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2021"
 license = "Apache-2.0"
-description = "ForgeWitness M4 - ForgeCTM adapter gate semantics + adapter actor scoping (mock/fixture/fake-ssh proven), forgecheck/1 contract"
+description = "ForgeWitness M5 - scheduled deep checks, ForgeProbe external tests, upgrade soak, retention/backup (mock/fixture/fake-ssh proven), forgecheck/1 contract"
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
