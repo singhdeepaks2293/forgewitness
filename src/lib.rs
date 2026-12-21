@@ -1,6 +1,9 @@
-//! ForgeWitness M1 core: catalogue-only commands, pack model, Raw/TextFSM
-//! engine, verdict algebra, compare, redaction. Fixture only, no device
-//! contact, no SSH. Plan: forgewitness-plan-v2.2.md (11A/11B/11C normative).
+//! ForgeWitness core: catalogue-only commands, pack model, Raw/TextFSM
+//! engine, verdict algebra, compare, redaction (M1), plus read-only SSH
+//! collection with pinned host keys (M2, src/collect.rs). M2 is proven
+//! against a fake ssh shim only; no real device contact is claimed.
+//! Plan: docs/plan-v2.2.md (11A/11B/11C normative).
+pub mod collect;
 pub mod textfsm;
 
 use regex::Regex;
@@ -12,7 +15,8 @@ use std::collections::BTreeMap;
 pub const CONTRACT: &str = "forgecheck/1"; // name-independent wire id (E2)
 pub const CATALOGUE_VERSION: &str = "catalogue/1";
 pub const ENGINE_VERSION: &str = "forgewitness-engine/1 textfsm-subset/1";
-pub const TIER: &str = "fixture";
+pub const VERSION: &str = "0.2.0";
+pub const TIER: &str = "fake-ssh"; // M2 proven vs fake ssh shim; no real device verified
 pub const FRESHNESS_TTL_SECS: i64 = 900; // inventory/intent N/A source (P1-c)
 pub const PRE_RUN_TTL_SECS: i64 = 3600;
 pub const RUN_TTL_SECS: i64 = 86400;
@@ -634,6 +638,68 @@ pub fn approval_pin(pack_id: &str, pack_hash: &str, intent: &Value, pre_run_id: 
         "warning_ack_actor_role": "operator|admin bound to ForgeCTM approval/SoD roles (M1 freeze)",
     })
 }
+// ---------------- Snapshot compare: Pre | Expected | Post (M2) -------------
+/// Transition verdict for one check between pre and post snapshots.
+/// Applicable-in-pre but N/A-in-post = FAIL (service vanished, E1),
+/// never silent N/A. Both N/A = NOT_APPLICABLE. Post UNKNOWN = UNKNOWN
+/// unless post is a blocking FAIL (handled by overall algebra).
+pub fn transition_verdict(pre: Option<&str>, post: Option<&str>) -> &'static str {
+    match (pre, post) {
+        (Some("NOT_APPLICABLE"), Some("NOT_APPLICABLE")) => "NOT_APPLICABLE",
+        (Some("PASS") | Some("FAIL") | Some("UNKNOWN"), Some("NOT_APPLICABLE")) => "FAIL",
+        (_, Some("PASS")) => "PASS",
+        (_, Some("FAIL")) => "FAIL",
+        (_, Some("UNKNOWN")) => "UNKNOWN",
+        (_, Some("NOT_APPLICABLE")) => "NOT_APPLICABLE", // no pre baseline
+        _ => "UNKNOWN", // missing in post snapshot
+    }
+}
+/// Build Pre|Expected|Post rows from two runs' result arrays
+/// (each result: name/verdict/on_fail/expected/actual/evidence_hash).
+pub fn compare_snapshots(pre_results: &[Value], post_results: &[Value]) -> Vec<Value> {
+    let mut names: Vec<String> = Vec::new();
+    for r in pre_results.iter().chain(post_results.iter()) {
+        if let Some(n) = r.get("name").and_then(|v| v.as_str()) {
+            if !names.contains(&n.to_string()) { names.push(n.to_string()); }
+        }
+    }
+    names.iter().map(|name| {
+        let pre = pre_results.iter().find(|r| r.get("name").and_then(|v| v.as_str()) == Some(name));
+        let post = post_results.iter().find(|r| r.get("name").and_then(|v| v.as_str()) == Some(name));
+        let cell = |r: Option<&Value>| match r {
+            Some(r) => json!({"verdict": r.get("verdict").cloned().unwrap_or(Value::Null),
+                              "actual": r.get("actual").cloned().unwrap_or(Value::Null),
+                              "evidence_hash": r.get("evidence_hash").cloned().unwrap_or(Value::Null)}),
+            None => Value::Null,
+        };
+        json!({
+            "check": name,
+            "pre": cell(pre),
+            "expected": post.and_then(|r| r.get("expected").cloned())
+                .or_else(|| pre.and_then(|r| r.get("expected").cloned()))
+                .unwrap_or(Value::Null),
+            "post": cell(post),
+            "on_fail": post.and_then(|r| r.get("on_fail").cloned()).unwrap_or(json!("block")),
+            "transition": transition_verdict(
+                pre.and_then(|r| r.get("verdict").and_then(|v| v.as_str())),
+                post.and_then(|r| r.get("verdict").and_then(|v| v.as_str()))),
+        })
+    }).collect()
+}
+/// Overall verdict over compare rows (same algebra as runs, E1/E4).
+pub fn compare_overall(rows: &[Value]) -> String {
+    let results: Vec<CheckResult> = rows.iter().map(|r| CheckResult {
+        name: r["check"].as_str().unwrap_or("").into(),
+        verdict: r["transition"].as_str().unwrap_or("UNKNOWN").into(),
+        on_fail: r["on_fail"].as_str().unwrap_or("block").into(),
+        command: None, catalogue_id: String::new(),
+        expected: Value::Null, actual: Value::Null,
+        evidence_hash: String::new(), redacted_sample: String::new(),
+        parsed: None, reason: String::new(),
+    }).collect();
+    overall_verdict(&results)
+}
+
 pub fn openapi() -> Value {
     let paths = [
         ("get", "/api/health"), ("post", "/api/login"), ("get", "/api/catalogue"),
@@ -642,6 +708,17 @@ pub fn openapi() -> Value {
         ("post", "/api/check-runs"), ("get", "/api/check-runs"), ("get", "/api/check-runs/{id}"),
         ("get", "/api/check-runs/{id}/compare"), ("get", "/api/check-runs/{id}/evidence"),
         ("post", "/api/check-runs/{id}/cancel"), ("post", "/api/check-runs/{id}/gate"),
+        ("get", "/api/devices"), ("post", "/api/devices"),
+        ("get", "/api/devices/{id}"), ("put", "/api/devices/{id}"),
+        ("delete", "/api/devices/{id}"),
+        ("post", "/api/devices/{id}/host-key/probe"),
+        ("post", "/api/devices/{id}/host-key/enroll"),
+        ("post", "/api/collection-runs"), ("get", "/api/collection-runs"),
+        ("get", "/api/collection-runs/{id}"),
+        ("post", "/api/collection-runs/{id}/cancel"),
+        ("get", "/api/snapshots"), ("get", "/api/snapshots/{id}"),
+        ("post", "/api/snapshots/compare"),
+        ("get", "/api/credentials/state"), ("post", "/api/credentials/reset"),
         ("get", "/api/audit"), ("get", "/api/openapi.json"),
     ];
     let mut p = Map::new();
@@ -651,7 +728,7 @@ pub fn openapi() -> Value {
             .insert(m.into(), json!({"summary": format!("{m} {path}"), "responses": {"200": {"description": "ok"}}}));
     }
     json!({"openapi": "3.0.0",
-        "info": {"title": "ForgeWitness", "version": "0.1.0",
-                 "description": "contract forgecheck/1 (name-independent), tier=fixture, M1 no device contact"},
+        "info": {"title": "ForgeWitness", "version": VERSION,
+                 "description": "contract forgecheck/1 (name-independent), tier=fake-ssh, M2 catalogue-only SSH collection proven vs fake shim, no real device verified"},
         "paths": Value::Object(p)})
 }

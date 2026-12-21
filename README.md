@@ -29,19 +29,23 @@ authority**: it never pushes config, never auto-rollbacks, never
 auto-raises tickets. RunForge executes changes, ForgeCTM owns
 approval, ForgeSoT owns intent, ForgeProbe owns monitoring.
 
-## Status: M1, fixture only
+## Status: M2, fake-SSH proven (no real device yet)
 
 | Milestone | Scope | Status |
 |---|---|---|
-| M1 | Engine, command catalogue, packs, Raw/TextFSM, sample test, verdict algebra, evidence, `forgecheck/1` contract, GUI + API | **Built, public** |
-| M2 | Read-only SSH collection, snapshots, compare | Gated |
+| M1 | Engine, command catalogue, packs, Raw/TextFSM, sample test, verdict algebra, evidence, `forgecheck/1` contract, GUI + API | **Built, public** (0.1.0) |
+| M2 | Read-only SSH collection, device registry, pinned host keys, snapshots, compare | **Built** (0.2.0, fake-SSH labelled) |
 | M3 | Whole-router packs (BGP/MP-BGP/OSPF/IPsec/GRE), vendor coverage, lab packet capture | Gated |
 | M4 | ForgeCTM adapter: pack pinned into approval, pre/post gates | Gated |
 | M5 | Scheduled deep checks, ForgeProbe external tests, upgrade soak | Gated |
 
-**Honesty label: M1 is fixture only.** No device contact, no SSH.
-Sample outputs are fake. Real-device claims need M2/M3 lab packet
-capture. Design: [docs/plan-v2.2.md](docs/plan-v2.2.md), agreed 3/3
+**Honesty label: M2 is proven against a fake `ssh` shim only.**
+Collection runs catalogue commands over SSH with pinned host keys,
+but every test so far used scripted fake EOS/IOS-XE outputs — no real
+device has been contacted. Packet capture was attempted in the build
+environment and denied (CAP_NET_RAW dropped); see
+[CAPTURE-LOG.md](CAPTURE-LOG.md). Real-device claims need M3 lab
+packet capture. Design: [docs/plan-v2.2.md](docs/plan-v2.2.md), agreed 3/3
 (Muse + Qwen4-Max + ChatGPT). Wire contract `forgecheck/1` is
 name-independent by design. (Name history: ForgeCheck and
 ForgeAttest both turned out to be taken; renamed ForgeWitness
@@ -67,7 +71,7 @@ A service that is not configured is **NOT APPLICABLE** — never
 counted as PASS. A service present in pre but gone in post is
 FAIL/UNKNOWN, never silently N/A.
 
-## What M1 has
+## What M1+M2 have
 
 - **Command catalogue**: 16 seeded EOS + IOS-XE show commands
   (BGP, OSPF, interface, VLAN, version, default route).
@@ -105,6 +109,48 @@ FAIL/UNKNOWN, never silently N/A.
   machine actor can create and read runs but cannot publish packs
   or read raw evidence. Audit log with actor on every mutation.
   Host/Origin rebinding + CSRF defence.
+
+- **Device registry (M2)**: CRUD API + GUI (name, host, port, vendor,
+  credential reference, host-key fingerprint/status). Host is a
+  hostname/IP literal only — ssh-option injection (`-oProxyCommand=…`)
+  is rejected. Changing host/port resets the pinned key.
+- **Host-key pinning (M2)**: explicit audited operator enrollment of a
+  SHA256 fingerprint (`POST /api/devices/{id}/host-key/enroll`,
+  `confirm:true`, operator/admin only — adapter/viewer/scheduled can
+  never enroll). A read-only probe shows the presented fingerprint
+  and enrolls nothing. **No auto-TOFU anywhere.** Collection probes
+  the presented key pre-auth (`ssh-keyscan`), compares to the pin,
+  and refuses before any auth attempt on mismatch or missing pin.
+- **SSH transport (M2)**: system OpenSSH client with strict options
+  (`StrictHostKeyChecking=yes`, per-session pinned known_hosts,
+  `GlobalKnownHostsFile=/dev/null`, no forwarding/agent/X11, bounded
+  connect/command timeouts, command as one argv element, no local
+  shell). russh exists in the local registry but would pull an async
+  runtime into this synchronous binary; OpenSSH is the audited,
+  replaceable choice. Test override: `FORGEWITNESS_SSH_BIN` /
+  `FORGEWITNESS_SSH_KEYSCAN_BIN` (fake shims in `scripts/`).
+  Catalogue pagination exception (`terminal length 0`) is not yet
+  applied — M3 lab item.
+- **Credentials by reference (M2)**: `env:NAME`, `file:/abs/path`, or
+  `vault:path` (resolved under `FORGEWITNESS_VAULT_DIR` when mounted,
+  otherwise explicitly unresolved). Material is JSON
+  `{username,password|identity_file}` or `username:password`, resolved
+  in memory only, handed to ssh via child-env `SSH_ASKPASS` (never
+  argv/disk), scrubbed from output, never stored/logged/in evidence.
+  Auth failure = UNKNOWN. Per-credential circuit breaker: bounded
+  failures (default 3) → cooldown (default 300s), visible at
+  `GET /api/credentials/state`, admin reset; while open, no ssh is
+  attempted at all.
+- **Collection runs + snapshots + compare (M2)**:
+  `POST /api/collection-runs` executes pack checks over SSH
+  (idempotent, async or `wait:true`), bounded convergence polling
+  (`convergence.timeout_secs/poll_interval_ms`) with cancel
+  (`POST /api/collection-runs/{id}/cancel`, in-flight ssh killed).
+  Each run stores a snapshot reusing M1 redacted + AES-256-GCM
+  encrypted evidence. `POST /api/snapshots/compare` and
+  `GET /api/check-runs/{id}/compare` return Pre | Expected | Post
+  rows with transition verdicts (applicable→N/A = FAIL, both N/A =
+  NOT_APPLICABLE, post UNKNOWN = UNKNOWN); GUI has the compare table.
 - **GUI + full API**: one Rust binary, `serve` (GUI+API) or
   `serve --no-ui` (API only, loses nothing), SQLite, loopback
   by default.
@@ -149,11 +195,28 @@ Try the seeded example pack in
 [fixtures/sample-pack.json](fixtures/sample-pack.json) through
 the GUI sample-test screen or `POST /api/packs/test-sample`.
 
+M2 collection, step by step (GUI Devices section does the same):
+1. Put the device credential in your vault/env — reference only in
+   ForgeWitness, e.g. `export FW_LEAF1_CRED='{"username":"netops","password":"..."}'`
+   (from your vault, never committed).
+2. Create the device: `POST /api/devices`
+   `{"name":"leaf1","host":"10.0.0.5","port":22,"vendor":"eos","credential_ref":"env:FW_LEAF1_CRED"}`.
+3. Verify the host key out-of-band, probe to see what the device
+   presents (`POST /api/devices/{id}/host-key/probe`), then enroll
+   explicitly: `POST /api/devices/{id}/host-key/enroll`
+   `{"fingerprint":"SHA256:...","confirm":true}`.
+4. Publish a pack, then collect:
+   `POST /api/collection-runs` `{"device_id":"...","pack_id":"...",
+   "stage":"pre","intent":{...},"idempotency_key":"...","wait":true}`.
+5. After the change, collect `stage:"post"` with `pre_run_id`, then
+   `POST /api/snapshots/compare` for the Pre | Expected | Post table.
+
 ## Test
 
 ```bash
-cargo test                      # 9/9
+cargo test                      # 19/19 (M1 9 + M2 10)
 python3 scripts/e2e_m1.py       # 54/54, both serve and --no-ui
+python3 scripts/e2e_m2.py       # 102/102, both serve and --no-ui, fake ssh
 python3 scripts/hooks/check.py  # credential scan
 ```
 
@@ -161,6 +224,13 @@ E2E proves, among other things: injection rejection, pack
 publish/hash, Raw + TextFSM sample verdicts, warning-ack gate,
 idempotent run replay, zero-applicable = UNKNOWN, stale N/A =
 UNKNOWN, and a planted secret absent from database/WAL bytes.
+M2 E2E additionally proves, against the fake ssh shim: no collection
+before enrollment and probe-enrolls-nothing (no TOFU), host-key
+mismatch refuses with ssh never invoked (shim invocation log), auth
+failure = UNKNOWN with circuit breaker opening and blocking further
+ssh, EOS + IOS-XE collection PASS, post FAIL, Pre|Expected|Post
+compare transitions, convergence polling, cancel, and credential
+value + device secret absent from database/WAL bytes.
 
 ## Never in this tool
 

@@ -53,7 +53,7 @@ def run_mode(port, no_ui, tmp):
             try:
                 s, v = req(port, "GET", "/api/health"); break
             except Exception: time.sleep(0.1)
-        check(f"{port} health fixture", s == 200 and v["tier"] == "fixture" and v["contract"] == "forgecheck/1")
+        check(f"{port} health fake-ssh", s == 200 and v["tier"] == "fake-ssh" and v["contract"] == "forgecheck/1")
         check(f"{port} retention defaults", v["retention_days"] == {"raw": 30, "parsed": 90, "verdicts": 365})
         # GUI
         try:

@@ -1,6 +1,6 @@
 <!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>ForgeWitness M1 — fixture</title>
+<title>ForgeWitness M2 — fake-ssh proven</title>
 <style>body{font-family:system-ui,sans-serif;margin:0;background:#0f172a;color:#e2e8f0}
 header{padding:14px 20px;background:#1e293b;display:flex;gap:16px;align-items:center}
 .badge{background:#b45309;color:#fff;padding:2px 10px;border-radius:10px;font-size:12px}
@@ -10,7 +10,7 @@ input,textarea,select{background:#0f172a;color:#e2e8f0;border:1px solid #475569;
 pre{white-space:pre-wrap;background:#020617;padding:10px;border-radius:8px;overflow:auto}
 table{border-collapse:collapse}td,th{border:1px solid #475569;padding:5px 9px}
 .pass{color:#4ade80}.fail{color:#f87171}.unknown{color:#fbbf24}</style></head><body>
-<header><h2 style="margin:0">ForgeWitness</h2><span class="badge">M1 FIXTURE — no device contact</span>
+<header><h2 style="margin:0">ForgeWitness</h2><span class="badge">M2 FAKE-SSH FIXTURE — catalogue-only SSH, no real device verified</span>
 <span>contract forgecheck/1 · catalogue-only commands</span></header>
 <main>
 <section><h3>Login</h3><input id="token" type="password" placeholder="Bearer token">
@@ -23,6 +23,36 @@ table{border-collapse:collapse}td,th{border:1px solid #475569;padding:5px 9px}
 <section><h3>Test against sample</h3>
 <textarea id="sample" rows="6" placeholder='{"pack":{...},"intent":{},"samples":{"check-name":"show output"}}'></textarea>
 <button onclick="testSample()">Run sample test</button><pre id="sampleOut"></pre></section>
+
+<section><h3>Devices (registry — credential by reference only, host key pinned)</h3>
+<button onclick="loadDevices()">Load devices</button><div id="devices"></div>
+<input id="devName" placeholder="name e.g. leaf1">
+<input id="devHost" placeholder="host (hostname or IP)">
+<input id="devPort" placeholder="port (22)" value="22">
+<select id="devVendor"><option value="eos">eos</option><option value="iosxe">iosxe</option></select>
+<input id="devCred" placeholder="credential_ref: env:NAME | file:/abs/path | vault:path (never a secret value)">
+<button onclick="createDevice()">Create device</button>
+<input id="devId" placeholder="device id (for probe / enroll / delete)">
+<button onclick="probeKey()">Probe presented host key (enrolls nothing)</button>
+<input id="devFp" placeholder="SHA256 fingerprint verified out-of-band">
+<button onclick="enrollKey()">Enroll host key (explicit, audited)</button>
+<button onclick="deleteDevice()">Delete device</button>
+<pre id="devOut"></pre></section>
+<section><h3>Collection run (read-only catalogue commands over SSH)</h3>
+<textarea id="collect" rows="6" placeholder='{"device_id":"dev-...","pack_id":"pack-...","stage":"pre","intent":{},"idempotency_key":"...","wait":true,"convergence":{"timeout_secs":30,"poll_interval_ms":1000}}'></textarea>
+<button onclick="collectRun()">Start collection</button>
+<input id="colId" placeholder="collection run id">
+<button onclick="loadCollect()">Load collection run</button>
+<button onclick="cancelCollect()">Cancel collection</button>
+<pre id="colOut"></pre></section>
+<section><h3>Snapshots &amp; compare (Pre | Expected | Post)</h3>
+<button onclick="loadSnapshots()">Load snapshots</button><pre id="snaps"></pre>
+<input id="preRun" placeholder="pre run/snapshot id">
+<input id="postRun" placeholder="post run/snapshot id">
+<button onclick="compareSnaps()">Compare</button>
+<div id="compareOut"></div></section>
+<section><h3>Credential circuit breakers (references only, never secret values)</h3>
+<button onclick="loadBreakers()">Load breaker state</button><pre id="breakers"></pre></section>
 <section><h3>Runs / evidence</h3><button onclick="loadRuns()">Load runs</button><pre id="runs"></pre></section>
 </main><script>
 let tok=sessionStorage.getItem('fa_token')||'';
@@ -39,4 +69,30 @@ async function testSample(){const b=JSON.parse(document.getElementById('sample')
  const [s,v]=await api('POST','/api/packs/test-sample',b);
  document.getElementById('sampleOut').textContent=JSON.stringify(v,null,2)}
 async function loadRuns(){const [s,v]=await api('GET','/api/check-runs');document.getElementById('runs').textContent=JSON.stringify(v,null,2)}
+
+function esc(x){return String(x==null?'':x).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]))}
+async function loadDevices(){const [s,v]=await api('GET','/api/devices');
+ document.getElementById('devices').innerHTML='<table><tr><th>id</th><th>name</th><th>host</th><th>vendor</th><th>credential_ref</th><th>host key</th><th>breaker</th></tr>'+
+ (v.devices||[]).map(d=>`<tr><td>${esc(d.id)}</td><td>${esc(d.name)}</td><td>${esc(d.host)}:${esc(d.port)}</td><td>${esc(d.vendor)}</td><td>${esc(d.credential_ref)}</td><td>${esc(d.host_key_status)} ${esc(d.host_key_fingerprint||'')}</td><td>${esc(d.credential_breaker?d.credential_breaker.state:'closed')}</td></tr>`).join('')+'</table>'}
+async function createDevice(){const b={name:devName.value,host:devHost.value,port:+devPort.value,vendor:devVendor.value,credential_ref:devCred.value};
+ const [s,v]=await api('POST','/api/devices',b);devOut.textContent=JSON.stringify(v,null,2);if(v.id)devId.value=v.id;loadDevices()}
+async function probeKey(){const [s,v]=await api('POST','/api/devices/'+devId.value+'/host-key/probe',{});
+ devOut.textContent=JSON.stringify(v,null,2);if(v.presented_fingerprint)devFp.value=v.presented_fingerprint}
+async function enrollKey(){const [s,v]=await api('POST','/api/devices/'+devId.value+'/host-key/enroll',{fingerprint:devFp.value,confirm:true});
+ devOut.textContent=JSON.stringify(v,null,2);loadDevices()}
+async function deleteDevice(){const [s,v]=await api('DELETE','/api/devices/'+devId.value);
+ devOut.textContent=JSON.stringify(v,null,2);loadDevices()}
+async function collectRun(){const b=JSON.parse(document.getElementById('collect').value);
+ const [s,v]=await api('POST','/api/collection-runs',b);colOut.textContent=JSON.stringify(v,null,2);if(v.id)colId.value=v.id}
+async function loadCollect(){const [s,v]=await api('GET','/api/collection-runs/'+colId.value);
+ colOut.textContent=JSON.stringify(v,null,2)}
+async function cancelCollect(){const [s,v]=await api('POST','/api/collection-runs/'+colId.value+'/cancel',{});
+ colOut.textContent=JSON.stringify(v,null,2)}
+async function loadSnapshots(){const [s,v]=await api('GET','/api/snapshots');snaps.textContent=JSON.stringify(v,null,2)}
+async function compareSnaps(){const [s,v]=await api('POST','/api/snapshots/compare',{pre_run_id:preRun.value,post_run_id:postRun.value});
+ const cls=t=>t=='PASS'?'pass':(t=='FAIL'?'fail':'unknown');
+ document.getElementById('compareOut').innerHTML='<p>compare overall: <b class="'+cls(v.compare_overall)+'">'+esc(v.compare_overall)+'</b></p>'+
+ '<table><tr><th>Check</th><th>Pre</th><th>Expected</th><th>Post</th><th>Transition</th></tr>'+
+ (v.rows||[]).map(r=>`<tr><td>${esc(r.check)}</td><td class="${cls(r.pre&&r.pre.verdict)}">${esc(r.pre?r.pre.verdict+' '+JSON.stringify(r.pre.actual):'—')}</td><td>${esc(JSON.stringify(r.expected))}</td><td class="${cls(r.post&&r.post.verdict)}">${esc(r.post?r.post.verdict+' '+JSON.stringify(r.post.actual):'—')}</td><td class="${cls(r.transition)}">${esc(r.transition)}</td></tr>`).join('')+'</table>'}
+async function loadBreakers(){const [s,v]=await api('GET','/api/credentials/state');breakers.textContent=JSON.stringify(v,null,2)}
 </script></body></html>
